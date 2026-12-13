@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import EventEmitter from "events"
+import { Task } from "../../task/Task"
+vi.mock("../../task/Task", () => ({ Task: vi.fn() }))
 
 import { AiCodeOrchestratorEventName } from "@ai-code-orchestrator/types"
 import { ClineProvider } from "../ClineProvider"
@@ -46,6 +48,7 @@ function providerBoundary(enabled: boolean, mode: string) {
 	const provider = Object.create(ClineProvider.prototype) as ClineProvider
 	Object.defineProperty(provider, "cwd", { value: process.cwd(), configurable: true })
 	Object.assign(provider, {
+		clineStack: [],
 		outputChannel: { appendLine: vi.fn() },
 		context: {
 			globalState: {
@@ -325,9 +328,12 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			apiConversationHistory: [],
 			abortTask: vi.fn(async () => undefined),
 		})
-		provider.getCurrentTask = vi.fn(() => ({ taskId: "root" }))
+		const root = Object.assign(new EventEmitter(), { taskId: "root", say: vi.fn(), getTokenUsage: vi.fn() })
+		provider.getCurrentTask = vi.fn(() => root)
+		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
 			currentApiConfigName: "default",
+			organizationAllowList: { allowAll: true },
 			autoApprovalEnabled: false,
 			alwaysAllowReadOnly: false,
 			alwaysAllowReadOnlyOutsideWorkspace: false,
@@ -341,7 +347,13 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			alwaysAllowFollowupQuestions: false,
 			followupAutoApproveTimeoutMs: 0,
 		}))
-		provider.delegateParentAndOpenChild = vi.fn(async () => child)
+		vi.mocked(Task).mockImplementationOnce(
+			() =>
+				Object.assign(child, {
+					runWorker: vi.fn(() => new Promise<void>(() => {})),
+					dispose: vi.fn(),
+				}) as unknown as Task,
+		)
 		const service = await provider.getOrchestrationService()
 		await service.start({
 			...input,
@@ -353,7 +365,7 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			},
 		})
 		await service.dispatch("run")
-		expect(provider.delegateParentAndOpenChild.mock.calls[0][0].workerPermissions.worktreeRoot).toBe(
+		expect(vi.mocked(Task).mock.calls.at(-1)?.[0].workerPermissions?.worktreeRoot).toBe(
 			isolated ? "/isolated/worker" : undefined,
 		)
 		child.emit(
@@ -365,7 +377,10 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		await new Promise((resolve) => setImmediate(resolve))
 		const snapshot = await service.getSnapshot("run")
 		expect(snapshot.nodes[0].status).toBe(isolated ? "ready_to_integrate" : "integrated")
-		if (!isolated) expect(snapshot.run.status).toBe("completed")
+		if (!isolated) {
+			expect(snapshot.run.status).toBe("completed")
+			expect(root.say).toHaveBeenCalledWith("completion_result", "completed")
+		}
 		expect(snapshot.nodes[0].outputContract).toEqual({
 			...resultContract,
 			filesRead: [],
@@ -382,9 +397,12 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			clineMessages: [],
 			apiConversationHistory: [],
 		})
-		provider.getCurrentTask = vi.fn(() => ({ taskId: "root" }))
+		const root = Object.assign(new EventEmitter(), { taskId: "root", say: vi.fn(), getTokenUsage: vi.fn() })
+		provider.getCurrentTask = vi.fn(() => root)
+		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
 			currentApiConfigName: "default",
+			organizationAllowList: { allowAll: true },
 			autoApprovalEnabled: false,
 			alwaysAllowReadOnly: false,
 			alwaysAllowReadOnlyOutsideWorkspace: false,
@@ -398,7 +416,13 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			alwaysAllowFollowupQuestions: false,
 			followupAutoApproveTimeoutMs: 0,
 		}))
-		provider.delegateParentAndOpenChild = vi.fn(async () => child)
+		vi.mocked(Task).mockImplementationOnce(
+			() =>
+				Object.assign(child, {
+					runWorker: vi.fn(() => new Promise<void>(() => {})),
+					dispose: vi.fn(),
+				}) as unknown as Task,
+		)
 		const service = await provider.getOrchestrationService()
 		await service.start(input)
 		await service.dispatch("run")
