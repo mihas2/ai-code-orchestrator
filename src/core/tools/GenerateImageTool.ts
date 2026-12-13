@@ -163,7 +163,7 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 		}
 
 		const fullPath = path.resolve(task.cwd, relPath)
-		const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
+		const isOutsideWorkspace = isPathOutsideWorkspace(fullPath, task.workerPermissions?.worktreeRoot)
 
 		const sharedMessageProps = {
 			tool: "generateImage" as const,
