@@ -1,6 +1,7 @@
 import { ProviderSettings } from "@ai-code-orchestrator/types"
 
 import { Task } from "../Task"
+import { TerminalRegistry } from "../../../integrations/terminal/TerminalRegistry"
 import { ClineProvider } from "../../webview/ClineProvider"
 
 // Mock dependencies
@@ -147,21 +148,12 @@ describe("Task dispose method", () => {
 
 	test("should clean up all resources in correct order", () => {
 		const removeAllListenersSpy = vi.spyOn(task, "removeAllListeners")
-		const consoleLogSpy = vi.spyOn(console, "log").mockImplementation(() => {})
 
-		// Call dispose
 		task.dispose()
 
-		// Verify dispose was called and logged
-		expect(consoleLogSpy).toHaveBeenCalledWith(
-			expect.stringContaining(`[Task#dispose] disposing task ${task.taskId}.${task.instanceId}`),
-		)
-
-		// Verify removeAllListeners was called first (before other cleanup)
 		expect(removeAllListenersSpy).toHaveBeenCalledOnce()
-
-		// Clean up
-		consoleLogSpy.mockRestore()
+		expect(TerminalRegistry.releaseTerminalsForTask).toHaveBeenCalledWith(task.taskId)
+		expect(removeAllListenersSpy).toHaveBeenCalledBefore(vi.mocked(TerminalRegistry.releaseTerminalsForTask))
 	})
 
 	test("should prevent memory leaks by removing listeners before other cleanup", () => {
