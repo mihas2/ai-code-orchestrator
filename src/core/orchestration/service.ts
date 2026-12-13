@@ -264,6 +264,18 @@ export class OrchestrationService implements OrchestratorService {
 				`node:${id}:${n.nodeId}:${n.attempt}:running`,
 			)
 			try {
+				// Pass only integrated, direct predecessors. Never copy a sibling's transcript.
+				n.inputContract.dependencySummaries = n.dependsOn.flatMap((nodeId) => {
+					const upstream = byId.get(nodeId)
+					if (upstream?.status !== "integrated" || !upstream.outputContract) return []
+					return [
+						{
+							nodeId,
+							summary: upstream.outputContract.summary.slice(0, 4000),
+							artifactRefs: [...upstream.artifactRefs],
+						},
+					]
+				})
 				const handle = await this.executor.start({
 					run: s.run,
 					node: n,
