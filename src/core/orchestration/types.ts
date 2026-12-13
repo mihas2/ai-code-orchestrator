@@ -209,6 +209,7 @@ export interface StartOrchestrationInput {
 	now?: number
 }
 export interface ChildEvent {
+	attempt?: number
 	artifacts?: ArtifactDescriptor[]
 	runId: string
 	nodeId: string
@@ -235,6 +236,7 @@ export interface RouteCapabilityValidator {
 }
 export interface OrchestrationExecutor {
 	readonly maxParallel?: number
+	writeScopes?(node: OrchestrationNode): string[]
 	start(input: { run: OrchestrationRun; node: OrchestrationNode; idempotencyKey: string }): Promise<ExecutionHandle>
 	recover?(run: OrchestrationRun, node: OrchestrationNode): Promise<ExecutionHandle | undefined>
 	review?(input: {
