@@ -1291,10 +1291,10 @@ export class ClineProvider
 		}
 		if (!this.orchestrationService) {
 			const workerRegistry = new GitWorkerWorkspaceRegistry(this.cwd)
-			// Orchestration workers use dedicated git worktrees; regular delegation remains unchanged.
-			// than constructing a Task directly, so parent lineage and history are persisted.
+			// The shared workspace registry coordinates write scopes in the scheduler.
 			const executor: OrchestrationExecutor = {
-				maxParallel: settings.maxParallelWorkers,
+				// dispatch() applies the per-run limit from settingsSnapshot.
+				maxParallel: 32,
 				start: async ({ run, node, idempotencyKey }) => {
 					// Delegation is serialized: the currently active task is the parent
 					// (after the first node this is the previous child, not the root).
@@ -1397,19 +1397,24 @@ export class ClineProvider
 										)
 									})(),
 						explicitRole: node.mode,
+						workerPermissions: {
+							allowWorkerCommands: run.settingsSnapshot.allowWorkerCommands,
+							allowWorkerMcp: run.settingsSnapshot.allowWorkerMcp,
+						},
 					})
 					node.taskId = child.taskId
 					const complete = async (_taskId: string, usage: TokenUsage) => {
 						child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
 						child.off(AiCodeOrchestratorEventName.TaskAborted, aborted)
+						let extracted: ReturnType<typeof extractResultContract>
 						try {
-							const extracted = extractResultContract({
+							extracted = extractResultContract({
 								completionMessages: child.clineMessages,
 								apiHistory: child.apiConversationHistory,
 								fileScopes: node.inputContract.fileScopes,
-								// Validate worker reports against the isolated workspace, not the parent cwd.
+								// Validate paths relative to the workspace assigned to this worker.
 								cwd: workspace.path,
-								persistTranscript: !!settings.persistTranscripts,
+								persistTranscript: !!run.settingsSnapshot.persistTranscripts,
 								usage: {
 									inputTokens: usage.totalTokensIn ?? 0,
 									outputTokens: usage.totalTokensOut ?? 0,
@@ -1423,16 +1428,6 @@ export class ClineProvider
 											role: node.route.role,
 										}
 									: undefined,
-							})
-							// Use ready_to_integrate when integration approval is required, otherwise integrated
-							const status = settings.requireIntegrationApproval ? "ready_to_integrate" : "integrated"
-							await this.orchestrationService?.handleChildEvent({
-								runId: run.runId,
-								nodeId: node.nodeId,
-								idempotencyKey: `${idempotencyKey}:completed`,
-								status,
-								result: extracted.result,
-								usage: extracted.usage,
 							})
 						} catch (error) {
 							await this.orchestrationService?.handleChildEvent({
@@ -1454,7 +1449,21 @@ export class ClineProvider
 									recoverable: true,
 								},
 							})
+							return
 						}
+						// Review and integration are decided by the service, independently of the transport result.
+						await this.orchestrationService
+							?.handleChildEvent({
+								runId: run.runId,
+								nodeId: node.nodeId,
+								idempotencyKey: `${idempotencyKey}:completed`,
+								status: "integrated",
+								result: extracted.result,
+								usage: extracted.usage,
+							})
+							.catch((error) =>
+								this.log(`[Orchestration] Failed to process completion: ${String(error)}`),
+							)
 					}
 					const aborted = async () => {
 						child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
@@ -1473,6 +1482,8 @@ export class ClineProvider
 						taskId: child.taskId,
 						workspacePath: workspace.path,
 						cancel: async (reason?: string) => {
+							child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
+							child.off(AiCodeOrchestratorEventName.TaskAborted, aborted)
 							child.abortReason = reason as any
 							await child.abortTask()
 						},
@@ -3153,7 +3164,7 @@ export class ClineProvider
 		text?: string,
 		images?: string[],
 		parentTask?: Task,
-		options: CreateTaskOptions = {},
+		options: CreateTaskOptions & { workerPermissions?: Task["workerPermissions"] } = {},
 		configuration: AiCodeOrchestratorSettings = {},
 		explicitRole?: string,
 	): Promise<Task> {
@@ -3526,17 +3537,9 @@ export class ClineProvider
 		workspacePath?: string
 		configuration?: AiCodeOrchestratorSettings
 		explicitRole?: string
+		workerPermissions?: Task["workerPermissions"]
 	}): Promise<Task> {
 		const { parentTaskId, message, initialTodos, mode, workspacePath, configuration, explicitRole } = params
-		console.log(
-			"[orchestrator-delegation] explicitRole:",
-			explicitRole,
-			"taskMode:",
-			mode,
-			"resolvedConfig:",
-			configuration ?? {},
-		)
-
 		// Check that parent is not already in the delegation process
 		if (this.delegationInProgress.has(parentTaskId)) {
 			throw new Error(`[delegateParentAndOpenChild] Parent ${parentTaskId} is already delegating`)
@@ -3660,6 +3663,7 @@ export class ClineProvider
 						initialStatus: "active",
 						startTask: false,
 						workspacePath,
+						...(params.workerPermissions && { workerPermissions: params.workerPermissions }),
 					},
 					configuration,
 					explicitRole,
