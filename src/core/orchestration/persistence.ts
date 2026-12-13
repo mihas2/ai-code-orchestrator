@@ -32,7 +32,7 @@ export class GlobalStateOrchestrationPersistence implements OrchestrationPersist
 		return this.read().snapshots[id]
 	}
 	async save(snapshot: OrchestrationSnapshot, event?: OrchestrationEvent): Promise<void> {
-		this.queue = this.queue.then(async () => {
+		const operation = this.queue.then(async () => {
 			const store = this.read(),
 				current = store.snapshots[snapshot.run.runId]
 			if (current && snapshot.run.eventSequence < current.run.eventSequence)
@@ -42,7 +42,8 @@ export class GlobalStateOrchestrationPersistence implements OrchestrationPersist
 			store.snapshots[snapshot.run.runId] = { ...snapshot, events: events.slice(-MAX_EVENTS) }
 			await this.state.update(GlobalStateOrchestrationPersistence.KEY, store)
 		})
-		return this.queue
+		this.queue = operation.catch(() => undefined)
+		return operation
 	}
 	async scanRecoverable() {
 		return Object.values(this.read().snapshots).filter(
