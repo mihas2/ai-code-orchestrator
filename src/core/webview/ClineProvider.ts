@@ -89,7 +89,7 @@ import { OrchestrationService } from "../orchestration/service"
 import { GitIntegrationAdapter } from "../orchestration/integrationAdapter"
 import { OrchestrationSynthesisAdapter, ReviewerAdapter } from "../orchestration/reviewerAdapter"
 import { GlobalStateOrchestrationPersistence } from "../orchestration/persistence"
-import { AgentRuntime } from "../orchestration/agentRuntime"
+import { AgentRuntime, describeWorkers } from "../orchestration/agentRuntime"
 import type { OrchestrationNode } from "../orchestration/types"
 import {
 	isReviewOnlyGoal,
@@ -178,6 +178,7 @@ export class ClineProvider
 	public readonly customModesManager: CustomModesManager
 	private orchestrationService?: OrchestrationService
 	private agentRuntime?: AgentRuntime
+	private archivedWorkers?: ReturnType<typeof describeWorkers>
 
 	constructor(
 		readonly context: vscode.ExtensionContext,
@@ -1006,6 +1007,28 @@ export class ClineProvider
 			effectiveApiConfiguration[modelKey] = historyItem.modelId
 		}
 
+		// Restore terminal cards from the existing snapshot once per history open.
+		// Never represent a persisted running node as a live worker after reload.
+		this.archivedWorkers = undefined
+		if (
+			historyItem.mode ===
+			((await this.contextProxy.getValue("orchestrationSettings"))?.orchestratorModeSlug ?? "orchestrator")
+		) {
+			try {
+				const snapshot = await new GlobalStateOrchestrationPersistence(this.context.globalState).load(
+					"run:" + historyItem.id,
+				)
+				if (
+					snapshot?.run.rootTaskId === historyItem.id &&
+					["completed", "failed", "canceled"].includes(snapshot.run.status)
+				) {
+					this.archivedWorkers = describeWorkers(snapshot)
+				}
+			} catch (error) {
+				this.log("[Orchestration] Cannot restore subtask details: " + String(error))
+			}
+		}
+
 		const task = new Task({
 			provider: this,
 			apiConfiguration: effectiveApiConfiguration,
@@ -1333,10 +1356,21 @@ export class ClineProvider
 		return { apiConfiguration, name: selectedProfile.name ?? route.profileId }
 	}
 
-	// Chat focus is independent of the delegation stack, which still owns the run.
+	// Only the root owns the chat and its input. Workers have separately scoped controls.
 	public getChatTask(): Task | undefined {
+		return this.getCurrentTask()
+	}
+
+	public getWorkerOverview() {
 		const root = this.getCurrentTask()
-		return this.agentRuntime?.foreground(root) ?? root
+		return (
+			this.agentRuntime?.overview(root) ??
+			(this.archivedWorkers && this.archivedWorkers.rootTaskId === root?.taskId ? this.archivedWorkers : null)
+		)
+	}
+
+	public respondToWorker(message: WebviewMessage) {
+		return this.agentRuntime?.respond(message) ?? false
 	}
 
 	public async getOrchestrationService(): Promise<OrchestrationService> {
@@ -1376,7 +1410,16 @@ export class ClineProvider
 					if (snapshot) await this.postMessageToWebview({ type: "orchestrationSnapshot", payload: snapshot })
 					const root = this.getCurrentTask()
 					if (root && !root.abort && root.taskId === snapshot?.run.rootTaskId) {
-						if (event.type === "orchestrationCompleted" && snapshot.synthesis) {
+						executor.observe(snapshot)
+						if (snapshot.run.status === "canceled") {
+							const summary = snapshot.nodes
+								.map((n) => {
+									const icon = n.status === "integrated" ? "✓" : n.status === "failed" ? "✗" : "⏹"
+									return "- " + icon + " " + n.mode + " · " + n.title
+								})
+								.join("\n")
+							await root.say("text", summary)
+						} else if (event.type === "orchestrationCompleted" && snapshot.synthesis) {
 							const summary = snapshot.synthesis.nodeSummaries
 								.map((n) => n.summary)
 								.filter(Boolean)
@@ -2490,6 +2533,7 @@ export class ClineProvider
 			autoCondenseContextPercent: autoCondenseContextPercent ?? 100,
 			uriScheme: vscode.env.uriScheme,
 			currentTaskId: currentTask?.taskId,
+			workerOverview: this.getWorkerOverview(),
 			currentTaskInstanceId: currentTask?.instanceId,
 			currentTaskItem:
 				includeTaskHistory && currentTask?.taskId ? this.taskHistoryStore.get(currentTask.taskId) : undefined,
@@ -3276,9 +3320,9 @@ export class ClineProvider
 			return
 		}
 
-		if (task !== this.getCurrentTask() && this.agentRuntime) {
-			const worker = this.agentRuntime.lookup(task)
-			if (worker) await this.orchestrationService?.cancelNode(worker.runId, worker.nodeId, worker.root.taskId)
+		const overview = this.getWorkerOverview()
+		if (overview && !["completed", "failed", "canceled"].includes(overview.status)) {
+			await this.orchestrationService?.cancel(overview.runId, task.taskId)
 			return
 		}
 
