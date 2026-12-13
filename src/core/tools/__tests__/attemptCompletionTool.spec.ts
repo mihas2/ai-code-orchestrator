@@ -472,6 +472,29 @@ describe("attemptCompletionTool", () => {
 		})
 
 		describe("completion lifecycle", () => {
+			it("delivers DAG completion without asking to reopen the parent", async () => {
+				Object.assign(mockTask, {
+					workerPermissions: { allowWorkerCommands: false, allowWorkerMcp: false },
+					parentTaskId: "root",
+					setCompletionStatus: vi.fn(),
+				})
+				await attemptCompletionTool.execute({ result: "done" }, mockTask as Task, {
+					askApproval: mockAskApproval,
+					handleError: mockHandleError,
+					pushToolResult: mockPushToolResult,
+					askFinishSubTaskApproval: mockAskFinishSubTaskApproval,
+					toolDescription: mockToolDescription,
+				})
+				expect(mockTask.ask).not.toHaveBeenCalled()
+				expect(mockAskFinishSubTaskApproval).not.toHaveBeenCalled()
+				expect(mockTask.emit).toHaveBeenCalledWith(
+					AiCodeOrchestratorEventName.TaskCompleted,
+					"task_1",
+					expect.anything(),
+					expect.anything(),
+				)
+			})
+
 			it("emits TaskCompleted only when completion is accepted", async () => {
 				const block: AttemptCompletionToolUse = {
 					type: "tool_use",
