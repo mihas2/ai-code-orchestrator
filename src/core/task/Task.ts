@@ -152,6 +152,7 @@ export function unparsedNativeToolCallFallback(name: string, id: string): ToolUs
 }
 
 export interface TaskOptions extends CreateTaskOptions {
+	onWorkerAsk?: () => void
 	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean; worktreeRoot?: string }>
 	provider: ClineProvider
 	apiConfiguration: ProviderSettings
@@ -177,6 +178,7 @@ export interface TaskOptions extends CreateTaskOptions {
 
 export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	readonly workerPermissions?: TaskOptions["workerPermissions"]
+	private readonly onWorkerAsk?: () => void
 	readonly taskId: string
 	readonly rootTaskId?: string
 	readonly parentTaskId?: string
@@ -534,6 +536,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		taskMode,
 		rootTask,
 		parentTask,
+		onWorkerAsk,
 		workerPermissions,
 		taskNumber = -1,
 		onCreated,
@@ -600,6 +603,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.checkpointTimeout = checkpointTimeout
 
 		this.parentTask = parentTask
+		this.onWorkerAsk = onWorkerAsk
 		const inherited = parentTask?.workerPermissions
 		this.workerPermissions = workerPermissions
 			? {
@@ -1599,6 +1603,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const isStatusMutable = !partial && isBlocking && !isMessageQueued && approval.decision === "ask"
 
 		if (isStatusMutable) {
+			this.onWorkerAsk?.()
 			const statusMutationTimeout = 2_000
 
 			if (isInteractiveAsk(type)) {
@@ -1656,6 +1661,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// Wait for askResponse to be set
 		await pWaitFor(
 			() => {
+				if (this.abort) return true
 				if (this.askResponse !== undefined || this.lastMessageTs !== askTs) {
 					return true
 				}
@@ -1682,6 +1688,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			},
 			{ interval: 100 },
 		)
+
+		if (this.abort) {
+			timeouts.forEach((timeout) => clearTimeout(timeout))
+			throw new AskIgnoredError("aborted")
+		}
 
 		if (this.lastMessageTs !== askTs) {
 			// Could happen if we send multiple asks in a row i.e. with
@@ -2330,6 +2341,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				}
 			})
 		}
+	}
+
+	/** The runtime owns the worker loop and observes failures instead of logging and waiting for a timeout. */
+	public async runWorker(): Promise<void> {
+		if (!this.workerPermissions || this._started) throw new Error("Expected an unstarted worker")
+		this._started = true
+		await this.startTask(this.metadata.task ?? undefined, this.metadata.images ?? undefined)
 	}
 
 	private async startTask(task?: string, images?: string[]): Promise<void> {
