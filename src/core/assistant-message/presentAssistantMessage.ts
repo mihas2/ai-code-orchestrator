@@ -778,7 +778,9 @@ async function presentAssistantMessageCore(cline: Task): Promise<void> {
 					const permissions = cline.workerPermissions
 					if (
 						permissions &&
-						((block.name === "execute_command" && !permissions.allowWorkerCommands) ||
+						(block.name === "new_task" ||
+							block.name === "switch_mode" ||
+							(block.name === "execute_command" && !permissions.allowWorkerCommands) ||
 							((block.name === "use_mcp_tool" || block.name === "access_mcp_resource") &&
 								!permissions.allowWorkerMcp))
 					) {
