@@ -159,7 +159,7 @@ function setup(instant = false) {
 }
 
 describe("Independent orchestration workers", () => {
-	it("starts sibling loops without touching the root, enforces capacity and routes asks in order", async () => {
+	it("starts sibling loops without touching the root, enforces capacity and keeps chat on the root", async () => {
 		const { provider, root, workers } = setup()
 		const service = await provider.getOrchestrationService()
 		await service.start(createInput(["a", "b", "c"]))
@@ -182,12 +182,13 @@ describe("Independent orchestration workers", () => {
 		expect(root.isPaused).toBe(false)
 		expect(provider.delegateParentAndOpenChild).not.toHaveBeenCalled()
 		expect(provider.setValues).not.toHaveBeenCalled()
-		expect(provider.getChatTask()).toBe(a)
+		expect(provider.getChatTask()).toBe(root)
+		expect(provider.getWorkerOverview()?.nodes.map((n) => n.status)).toEqual(["running", "running", "planned"])
 		b.options.onWorkerAsk!()
 		a.options.onWorkerAsk!()
-		expect(provider.getChatTask()).toBe(b)
+		expect(provider.getChatTask()).toBe(root)
 		b.emit(AiCodeOrchestratorEventName.TaskAskResponded)
-		expect(provider.getChatTask()).toBe(a)
+		expect(provider.getChatTask()).toBe(root)
 		await service.cancelNode("run", "a", "root")
 		expect(a.abortTask).toHaveBeenCalledOnce()
 		expect(b.abortTask).not.toHaveBeenCalled()
@@ -195,7 +196,44 @@ describe("Independent orchestration workers", () => {
 		expect((await service.getSnapshot("run")).run.activeNodeIds).toEqual(["b", "c"])
 		await service.cancel("run", "root")
 		expect(b.abortTask).toHaveBeenCalledOnce()
+		expect(workers[2].abortTask).toHaveBeenCalledOnce()
 		expect(provider.getChatTask()).toBe(root)
+		expect(provider.getWorkerOverview()?.nodes.map((n) => n.status)).toEqual(["canceled", "canceled", "canceled"])
+		expect(root.say).toHaveBeenCalledWith("text", expect.stringContaining("Worker c"))
+	})
+
+	it("keeps queued work stopped and closes a partial run when its last sibling finishes", async () => {
+		const { provider, workers, root } = setup()
+		const service = await provider.getOrchestrationService()
+		await service.start(createInput(["a", "b", "c"]))
+		await service.dispatch("run")
+		await service.cancelNode("run", "c", "root")
+		await service.cancelNode("run", "a", "root")
+		expect(workers).toHaveLength(2)
+		expect(workers[1].abortTask).not.toHaveBeenCalled()
+		expect(provider.getWorkerOverview()?.nodes.map((n) => n.status)).toEqual(["canceled", "running", "canceled"])
+		await service.handleChildEvent({
+			runId: "run",
+			nodeId: "b",
+			attempt: 1,
+			status: "integrated",
+			idempotencyKey: "b:done",
+			result: {
+				contractVersion: 1,
+				status: "completed",
+				summary: "done",
+				filesRead: [],
+				filesChanged: [],
+				artifactRefs: [],
+				tests: [],
+				assumptions: [],
+				risks: [],
+				openQuestions: [],
+				nextActions: [],
+			},
+		})
+		expect(provider.getWorkerOverview()?.status).toBe("canceled")
+		expect(root.say).toHaveBeenCalledWith("text", expect.stringContaining("✓ code · Worker b"))
 	})
 
 	it("handles an immediate completion during dispatch and ignores stale attempts", async () => {
@@ -356,16 +394,32 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 		await vi.waitFor(() => expect(entered).toHaveLength(2), { timeout: 4000 })
 		expect(host.getCurrentTask()).toBe(root)
 		await vi.waitFor(() => expect(entered.every((t) => t.clineMessages.at(-1)?.ask === "tool")).toBe(true))
-		const first = host.getChatTask()!
-		first.handleWebviewAskResponse("yesButtonClicked")
-		await vi.waitFor(() => expect(answers).toEqual([first.taskId + "yesButtonClicked"]), { timeout: 3000 })
-		await vi.waitFor(() => expect(host.getChatTask()).not.toBe(first))
-		const second = host.getChatTask()!
-		second.handleWebviewAskResponse("noButtonClicked")
-		await vi.waitFor(() => expect(answers[1]).toBe(second.taskId + "noButtonClicked"), { timeout: 3000 })
+		await vi.waitFor(() =>
+			expect(host.getWorkerOverview()?.nodes.map((n) => n.status)).toEqual(["waiting", "waiting"]),
+		)
+		const [second, first] = host.getWorkerOverview()!.nodes
+		const answer = (n: typeof first, askResponse: "yesButtonClicked" | "noButtonClicked") => ({
+			type: "orchestrationWorkerResponse" as const,
+			orchestrationRunId: "run",
+			orchestrationNodeId: n.id,
+			taskId: n.taskId,
+			instanceId: n.instanceId,
+			messageTs: n.request!.ts,
+			askResponse,
+		})
+		const yes = answer(first, "yesButtonClicked")
+		expect(host.getChatTask()).toBe(root)
+		expect(host.respondToWorker({ ...yes, messageTs: yes.messageTs - 1 })).toBe(false)
+		expect(host.respondToWorker({ ...yes, orchestrationNodeId: second.id })).toBe(false)
+		expect(host.respondToWorker(yes)).toBe(true)
+		expect(host.respondToWorker(yes)).toBe(false)
+		await vi.waitFor(() => expect(answers).toEqual([first.taskId! + "yesButtonClicked"]), { timeout: 3000 })
+		expect(host.getChatTask()).toBe(root)
+		expect(host.respondToWorker(answer(second, "noButtonClicked"))).toBe(true)
+		await vi.waitFor(() => expect(answers[1]).toBe(second.taskId! + "noButtonClicked"), { timeout: 3000 })
 		await vi.waitFor(() => expect(host.getChatTask()).toBe(root))
 		await vi.waitFor(async () => expect((await svc.getSnapshot("run")).run.status).toBe("completed"))
-		expect(root.say).toHaveBeenCalledWith("completion_result", expect.stringContaining(first.taskId))
+		expect(root.say).toHaveBeenCalledWith("completion_result", expect.stringContaining(first.taskId!))
 	} finally {
 		await svc.cancel("run", "root")
 		loop.mockRestore()
