@@ -162,7 +162,11 @@ export class OrchestrationService implements OrchestratorService {
 		return run
 	}
 
-	async dispatch(id: string) {
+	dispatch(id: string) {
+		return this.enqueueCompletion(id, () => this.dispatchReady(id))
+	}
+
+	private async dispatchReady(id: string) {
 		const s = await this.require(id)
 		// Dispatch is only valid while planning or executing. In particular, do not
 		// redispatch ready-to-integrate nodes after an integration conflict.
@@ -179,7 +183,7 @@ export class OrchestrationService implements OrchestratorService {
 			assertRunTransition(s.run.status, "dispatching")
 			s.run.status = "dispatching"
 		}
-		// Task has one active slot; honor the executor's safe concurrency cap.
+		// Reserve slots before starting independent task loops.
 		const capacity = Math.max(
 			0,
 			Math.min(s.run.settingsSnapshot.maxParallelWorkers, this.executor.maxParallel ?? 1) -
@@ -192,20 +196,25 @@ export class OrchestrationService implements OrchestratorService {
 				n.dependsOn.every((d) => byId.get(d)?.status === "integrated"),
 		)
 		const selected: OrchestrationNode[] = []
+		const writeScopes = (node: OrchestrationNode) => {
+			const { write, include } = node.inputContract.fileScopes
+			if (this.executor.writeScopes) return this.executor.writeScopes(node)
+			return write ?? include
+		}
 		const active = s.nodes.filter((node) => s.run.activeNodeIds.includes(node.nodeId))
 		for (const candidate of ready) {
 			if (selected.length >= capacity) break
 			// Check if candidate's fileScopes overlap with active or already selected nodes
 			// Workers in the main repository must not have conflicting write scopes
-			const writes = candidate.inputContract.fileScopes.write ?? candidate.inputContract.fileScopes.include
+			const writes = writeScopes(candidate)
 			const overlaps = [...active, ...selected].some((other) => {
-				const otherWrites = other.inputContract.fileScopes.write ?? other.inputContract.fileScopes.include
+				const otherWrites = writeScopes(other)
 				return this.hasScopeOverlap(writes, otherWrites)
 			})
 			if (!overlaps) selected.push(candidate)
 		}
 		for (const n of selected) {
-			if (terminalRun.has(s.run.status)) break
+			if (terminalRun.has(s.run.status) || s.run.statusBeforePause) break
 			const childLimit = s.run.settingsSnapshot.maxChildTokens
 			if (childLimit !== undefined && n.inputContract.tokenBudget > childLimit) {
 				await this.failNode(s, n, {
@@ -268,6 +277,7 @@ export class OrchestrationService implements OrchestratorService {
 				this.handles.set(workerKey(id, n.nodeId), handle)
 				this.startWatchdog(s, n, handle)
 			} catch (error) {
+				if (terminalRun.has(s.run.status)) break
 				await this.failNode(s, n, {
 					code: "dispatch_failed",
 					message: error instanceof Error ? error.message : String(error),
@@ -308,6 +318,7 @@ export class OrchestrationService implements OrchestratorService {
 		const s = await this.require(e.runId),
 			n = s.nodes.find((x) => x.nodeId === e.nodeId)
 		if (!n) throw new Error("Unknown orchestration node")
+		if (e.attempt !== undefined && n.attempt !== e.attempt) return
 		if (s.events.some((x) => x.idempotencyKey === e.idempotencyKey)) return
 		if (terminalRun.has(s.run.status) || n.status !== "running") return
 		const completion = e.status === "integrated" || e.status === "ready_to_integrate"
@@ -420,7 +431,7 @@ export class OrchestrationService implements OrchestratorService {
 		this.blockFailedDependencies(s)
 		await this.finishIfReady(s)
 		await this.persist(s)
-		if (!terminalRun.has(s.run.status) && s.run.status !== "paused") await this.dispatch(e.runId)
+		if (!terminalRun.has(s.run.status) && s.run.status !== "paused") await this.dispatchReady(e.runId)
 	}
 
 	async approvePlan(id: string) {
@@ -442,7 +453,7 @@ export class OrchestrationService implements OrchestratorService {
 			delete s.pendingApproval
 			await this.finishIfReady(s, true)
 			await this.persist(s)
-			await this.dispatch(id)
+			await this.dispatchReady(id)
 		})
 	}
 	async reviewNodeById(id: string, nid: string) {
@@ -612,7 +623,9 @@ export class OrchestrationService implements OrchestratorService {
 					message: `Node produced no child event within ${timeoutMs}ms`,
 					recoverable: true,
 				})
+				this.blockFailedDependencies(s)
 				await this.persist(s)
+				await this.dispatch(s.run.runId)
 			} catch (error) {
 				s.run.status = "failed"
 				s.run.error = {
@@ -650,7 +663,7 @@ export class OrchestrationService implements OrchestratorService {
 		await this.saveEvent(
 			s,
 			"nodeStatusChanged",
-			{ status: n.status, error },
+			{ nodeId: n.nodeId, status: n.status, error },
 			`node:${n.runId}:${n.nodeId}:${n.attempt}:failed`,
 		)
 	}
@@ -924,8 +937,17 @@ export class OrchestrationService implements OrchestratorService {
 	 * Special case: "." overlaps with everything.
 	 */
 	private pathsOverlap(path1: string, path2: string): boolean {
-		const norm1 = path1.replace(/\/$/, "")
-		const norm2 = path2.replace(/\/$/, "")
+		// Treat each glob as a claim on its static directory prefix.
+		const prefix = (scope: string) => {
+			const parts = scope
+				.replaceAll("\\", "/")
+				.split("/")
+				.filter((p) => p && p !== ".")
+			const wildcard = parts.findIndex((p) => /[!*?\[\]{}()]/.test(p))
+			return (wildcard < 0 ? parts : parts.slice(0, wildcard)).join("/") || "."
+		}
+		const norm1 = prefix(path1)
+		const norm2 = prefix(path2)
 
 		// "." overlaps with everything
 		if (norm1 === "." || norm2 === ".") return true
