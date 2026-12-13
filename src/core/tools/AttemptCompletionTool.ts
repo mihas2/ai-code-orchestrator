@@ -84,6 +84,13 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 
 			await task.say("completion_result", result, undefined, false)
 
+			// DAG workers return a contract to the runtime. They never reopen the foreground chat.
+			if (task.workerPermissions) {
+				task.setCompletionStatus(TaskCompletionStatus.COMPLETING)
+				this.emitTaskCompleted(task)
+				return
+			}
+
 			// Check for subtask using parentTaskId (metadata-driven delegation)
 			if (task.parentTaskId) {
 				// Check if this subtask has already completed and returned to parent
