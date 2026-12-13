@@ -117,7 +117,7 @@ describe("presentAssistantMessage - approval tool hang fix", () => {
 		})
 	})
 
-	it.each(["execute_command", "use_mcp_tool", "access_mcp_resource", "mcp_tool_use"])(
+	it.each(["new_task", "switch_mode", "execute_command", "use_mcp_tool", "access_mcp_resource", "mcp_tool_use"])(
 		"rejects disabled worker tool %s before approval",
 		async (name) => {
 			mockTask.workerPermissions = { allowWorkerCommands: false, allowWorkerMcp: false }
