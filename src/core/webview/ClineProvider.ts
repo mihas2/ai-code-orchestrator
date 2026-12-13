@@ -89,15 +89,14 @@ import { OrchestrationService } from "../orchestration/service"
 import { GitIntegrationAdapter } from "../orchestration/integrationAdapter"
 import { OrchestrationSynthesisAdapter, ReviewerAdapter } from "../orchestration/reviewerAdapter"
 import { GlobalStateOrchestrationPersistence } from "../orchestration/persistence"
-import { GitWorkerWorkspaceRegistry } from "../orchestration/workerIsolation"
-import type { OrchestrationExecutor } from "../orchestration/types"
+import { AgentRuntime } from "../orchestration/agentRuntime"
+import type { OrchestrationNode } from "../orchestration/types"
 import {
 	isReviewOnlyGoal,
 	parseAndValidatePlan,
 	redactPlannerContext,
 	validateReviewOnlyPlan,
 } from "../orchestration/planner"
-import { extractResultContract, RESULT_CONTRACT_INSTRUCTION } from "../orchestration/resultContract"
 import type { ClineMessage, TodoItem } from "@ai-code-orchestrator/types"
 import { readApiMessages, saveApiMessages, saveTaskMessages, TaskHistoryStore } from "../task-persistence"
 import { readTaskMessages } from "../task-persistence/taskMessages"
@@ -178,6 +177,7 @@ export class ClineProvider
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 	private orchestrationService?: OrchestrationService
+	private agentRuntime?: AgentRuntime
 
 	constructor(
 		readonly context: vscode.ExtensionContext,
@@ -1124,10 +1124,11 @@ export class ClineProvider
 			(await import("@ai-code-orchestrator/types")).DEFAULT_ORCHESTRATION_SETTINGS
 		if ((await this.getMode()) !== (settings?.orchestratorModeSlug ?? "orchestrator"))
 			throw new Error("Orchestration is only available in orchestrator mode")
-		const state = await this.getState()
+		await task.say("text", goal)
+		task.isInitialized = true
 		const context = redactPlannerContext(`${goal}\nWorkspace: ${this.cwd}`)
 		const raw = await task.api.completePrompt(
-			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\nGoal: ${context}`,
+			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\nGoal: ${context}`,
 		)
 		let nodes: ReturnType<typeof parseAndValidatePlan>
 		try {
@@ -1155,9 +1156,10 @@ export class ClineProvider
 			node.inputContract.goal = goal
 			node.inputContract.parentContextDigest = "planner"
 		}
-		return await (
-			await this.getOrchestrationService()
-		).start({
+		const service = await this.getOrchestrationService()
+		if (task !== this.getCurrentTask() || task.abort || task.taskId !== rootTaskId)
+			throw new Error("Orchestration root changed during planning")
+		const run = await service.start({
 			runId,
 			rootTaskId,
 			goal,
@@ -1165,6 +1167,11 @@ export class ClineProvider
 			nodes,
 			estimatedTokens: nodes.reduce((s, n) => s + n.inputContract.tokenBudget, 0),
 		})
+		task.once(AiCodeOrchestratorEventName.TaskAborted, () => {
+			void service.cancel(runId, rootTaskId).catch((error) => this.log(String(error)))
+		})
+		if (task.abort || task !== this.getCurrentTask()) await service.cancel(runId, rootTaskId)
+		return run
 	}
 
 	private async resolveAssignedProfile({
@@ -1282,6 +1289,56 @@ export class ClineProvider
 		return route
 	}
 
+	private async resolveWorkerProfile(node: OrchestrationNode) {
+		const route = node.route
+		let selectedProfile: (ProviderSettings & { id?: string; name?: string }) | undefined
+		if (!route) throw new Error("Missing worker model route")
+		try {
+			selectedProfile = await this.providerSettingsManager.getProfile({ id: route.profileId })
+			if (!selectedProfile) throw new Error(`Profile '${route.profileId}' was not found by id`)
+		} catch (error) {
+			// Routes may use the profile name as a stable fallback when no id is persisted.
+			this.log(
+				`[Orchestration executor] Profile id '${route.profileId}' lookup failed; retrying by name: ${error instanceof Error ? error.message : String(error)}`,
+			)
+			try {
+				selectedProfile = await this.providerSettingsManager.getProfile({
+					name: route.profileId,
+				})
+				if (!selectedProfile) throw new Error(`Profile '${route.profileId}' was not found by name`)
+			} catch (nameError) {
+				const activeProfileName = (await this.getState()).currentApiConfigName ?? "default"
+				this.log(
+					`[Orchestration executor] Profile '${route.profileId}' unavailable; using active profile '${activeProfileName}': ${nameError instanceof Error ? nameError.message : String(nameError)}`,
+				)
+				selectedProfile = await this.providerSettingsManager.getProfile({
+					name: activeProfileName,
+				})
+			}
+		}
+		if (!selectedProfile?.apiProvider) {
+			throw new Error(`Resolved orchestration route '${route.profileId}' has no usable provider profile`)
+		}
+		const modelKey =
+			selectedProfile.apiProvider === "openai"
+				? "openAiModelId"
+				: modelIdKeysByProvider[selectedProfile.apiProvider as keyof typeof modelIdKeysByProvider] ||
+					"apiModelId"
+		const configuration = { ...selectedProfile }
+		for (const key of modelIdKeys) delete configuration[key]
+		const apiConfiguration = { ...configuration, [modelKey]: route.modelId }
+		if (!ProfileValidator.isProfileAllowed(apiConfiguration, (await this.getState()).organizationAllowList)) {
+			throw new OrganizationAllowListViolationError(t("common:errors.violated_organization_allowlist"))
+		}
+		return { apiConfiguration, name: selectedProfile.name ?? route.profileId }
+	}
+
+	// Chat focus is independent of the delegation stack, which still owns the run.
+	public getChatTask(): Task | undefined {
+		const root = this.getCurrentTask()
+		return this.agentRuntime?.foreground(root) ?? root
+	}
+
 	public async getOrchestrationService(): Promise<OrchestrationService> {
 		const settings =
 			(await this.contextProxy.getValue("orchestrationSettings")) ??
@@ -1290,262 +1347,13 @@ export class ClineProvider
 			throw new Error("Orchestration is only available in orchestrator mode")
 		}
 		if (!this.orchestrationService) {
-			const workerRegistry = new GitWorkerWorkspaceRegistry(this.cwd)
 			const integration = new GitIntegrationAdapter(this.cwd)
-			let fallbackWarningShown = false
-			const executor: OrchestrationExecutor = {
-				// dispatch() applies the per-run limit from settingsSnapshot.
-				maxParallel: 32,
-				start: async ({ run, node, idempotencyKey }) => {
-					// Delegation is serialized: the currently active task is the parent
-					// (after the first node this is the previous child, not the root).
-					let parent
-					try {
-						parent = this.getCurrentTask()
-					} catch {
-						throw new Error("Orchestration has no safe Task adapter in the current provider lifecycle")
-					}
-					if (!parent) throw new Error("Orchestration has no safe Task adapter: parent task is not active")
-
-					// Capture parent auto-approval settings before creating worker
-					const parentState = await this.getState()
-					const autoApprovalSettings = {
-						autoApprovalEnabled: parentState.autoApprovalEnabled,
-						alwaysAllowReadOnly: parentState.alwaysAllowReadOnly,
-						alwaysAllowReadOnlyOutsideWorkspace: parentState.alwaysAllowReadOnlyOutsideWorkspace,
-						alwaysAllowWrite: parentState.alwaysAllowWrite,
-						alwaysAllowWriteOutsideWorkspace: parentState.alwaysAllowWriteOutsideWorkspace,
-						alwaysAllowWriteProtected: parentState.alwaysAllowWriteProtected,
-						alwaysAllowExecute: parentState.alwaysAllowExecute,
-						alwaysAllowMcp: parentState.alwaysAllowMcp,
-						alwaysAllowModeSwitch: parentState.alwaysAllowModeSwitch,
-						alwaysAllowSubtasks: parentState.alwaysAllowSubtasks,
-						alwaysAllowFollowupQuestions: parentState.alwaysAllowFollowupQuestions,
-						followupAutoApproveTimeoutMs: parentState.followupAutoApproveTimeoutMs,
-					}
-
-					const route = node.route
-					let selectedProfile: (ProviderSettings & { id?: string; name?: string }) | undefined
-					if (route) {
-						try {
-							selectedProfile = await this.providerSettingsManager.getProfile({ id: route.profileId })
-							if (!selectedProfile) throw new Error(`Profile '${route.profileId}' was not found by id`)
-						} catch (error) {
-							// Routes may use the profile name as a stable fallback when no id is persisted.
-							this.log(
-								`[Orchestration executor] Profile id '${route.profileId}' lookup failed; retrying by name: ${error instanceof Error ? error.message : String(error)}`,
-							)
-							try {
-								selectedProfile = await this.providerSettingsManager.getProfile({
-									name: route.profileId,
-								})
-								if (!selectedProfile)
-									throw new Error(`Profile '${route.profileId}' was not found by name`)
-							} catch (nameError) {
-								const activeProfileName = (await this.getState()).currentApiConfigName ?? "default"
-								this.log(
-									`[Orchestration executor] Profile '${route.profileId}' unavailable; using active profile '${activeProfileName}': ${nameError instanceof Error ? nameError.message : String(nameError)}`,
-								)
-								selectedProfile = await this.providerSettingsManager.getProfile({
-									name: activeProfileName,
-								})
-							}
-						}
-						if (!selectedProfile?.apiProvider) {
-							throw new Error(
-								`Resolved orchestration route '${route.profileId}' has no usable provider profile`,
-							)
-						}
-					}
-					const workspace = await workerRegistry.allocate(
-						run.runId,
-						node.nodeId,
-						node.attempt,
-						run.settingsSnapshot.useWorkerWorktrees === true,
-					)
-					node.workspaceMode = workspace.isolated ? "isolated" : "shared"
-					if (!workspace.isolated && workspace.reason && !fallbackWarningShown) {
-						fallbackWarningShown = true
-						void vscode.window.showWarningMessage(
-							`${workspace.reason}. Workers will edit the open folder directly without patch isolation.`,
-						)
-					}
-					let child: Task
-					try {
-						child = await this.delegateParentAndOpenChild({
-							parentTaskId: parent.taskId,
-							message: [
-								node.title,
-								node.objective,
-								`Acceptance criteria: ${node.inputContract.acceptanceCriteria.join("; ")}`,
-								`Declared file scopes: ${JSON.stringify(node.inputContract.fileScopes)}`,
-								RESULT_CONTRACT_INSTRUCTION,
-								"Edit files only in your assigned working directory. Leave artifactRefs empty.",
-							].join("\n\n"),
-							initialTodos: [],
-							mode: node.mode,
-							workspacePath: workspace.path,
-							configuration:
-								selectedProfile && route
-									? (() => {
-											const modelKey =
-												selectedProfile.apiProvider === "openai"
-													? "openAiModelId"
-													: modelIdKeysByProvider[
-															selectedProfile.apiProvider as keyof typeof modelIdKeysByProvider
-														] || "apiModelId"
-											const configuration = { ...selectedProfile }
-											for (const key of modelIdKeys) delete configuration[key]
-											return {
-												...configuration,
-												[modelKey]: route.modelId,
-												currentApiConfigName: selectedProfile.name,
-												// Inherit auto-approval settings from parent
-												...autoApprovalSettings,
-											}
-										})()
-									: (() => {
-											this.log(
-												`[Orchestration executor] Missing resolved configuration for node '${node.nodeId}', role '${node.role}', route=${JSON.stringify(route)}`,
-											)
-											throw new Error(
-												`Unable to create configuration for orchestration node '${node.nodeId}'`,
-											)
-										})(),
-							explicitRole: node.mode,
-							workerPermissions: {
-								allowWorkerCommands: run.settingsSnapshot.allowWorkerCommands,
-								allowWorkerMcp: run.settingsSnapshot.allowWorkerMcp,
-								worktreeRoot: workspace.isolated ? workspace.path : undefined,
-							},
-						})
-					} catch (error) {
-						await workerRegistry.release(workspace.workerId, true)
-						throw error
-					}
-					node.taskId = child.taskId
-					const complete = async (_taskId: string, usage: TokenUsage) => {
-						child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
-						child.off(AiCodeOrchestratorEventName.TaskAborted, aborted)
-						let extracted: ReturnType<typeof extractResultContract>
-						try {
-							extracted = extractResultContract({
-								completionMessages: child.clineMessages,
-								apiHistory: child.apiConversationHistory,
-								fileScopes: node.inputContract.fileScopes,
-								// Validate paths relative to the workspace assigned to this worker.
-								cwd: workspace.path,
-								persistTranscript: !!run.settingsSnapshot.persistTranscripts,
-								usage: {
-									inputTokens: usage.totalTokensIn ?? 0,
-									outputTokens: usage.totalTokensOut ?? 0,
-									cost: usage.totalCost,
-								},
-								route: node.route
-									? {
-											profileId: node.route.profileId,
-											provider: node.route.provider,
-											modelId: node.route.modelId,
-											role: node.route.role,
-										}
-									: undefined,
-							})
-						} catch (error) {
-							await this.orchestrationService?.handleChildEvent({
-								runId: run.runId,
-								nodeId: node.nodeId,
-								idempotencyKey: `${idempotencyKey}:contract-invalid`,
-								status: "failed",
-								usage: {
-									inputTokens: usage.totalTokensIn ?? 0,
-									outputTokens: usage.totalTokensOut ?? 0,
-									cost: usage.totalCost,
-								},
-								error: {
-									code:
-										error instanceof Error && error.message.includes("result_contract_missing")
-											? "result_contract_unavailable"
-											: "result_contract_invalid",
-									message: error instanceof Error ? error.message : String(error),
-									recoverable: true,
-								},
-							})
-							return
-						}
-						let artifacts: import("../orchestration/types").ArtifactDescriptor[] = []
-						try {
-							if (workspace.isolated && extracted.result.status === "completed") {
-								artifacts = await workerRegistry.capture(
-									workspace.workerId,
-									node.inputContract.fileScopes,
-								)
-								const filesChanged = artifacts.flatMap((a) => a.changedFiles ?? [])
-								if (!filesChanged.length && extracted.result.filesChanged.length)
-									throw new Error("Worker reported changes but the Git tree is unchanged")
-								extracted.result = {
-									...extracted.result,
-									filesChanged,
-									artifactRefs: artifacts.map((a) => a.ref),
-								}
-							}
-						} catch (error) {
-							await this.orchestrationService?.handleChildEvent({
-								runId: run.runId,
-								nodeId: node.nodeId,
-								idempotencyKey: `${idempotencyKey}:capture-failed`,
-								status: "failed",
-								usage: extracted.usage,
-								error: {
-									code: "artifact_capture_failed",
-									message: error instanceof Error ? error.message : String(error),
-									recoverable: true,
-								},
-							})
-							return
-						}
-						// Review and integration are decided by the service, independently of the transport result.
-						await this.orchestrationService
-							?.handleChildEvent({
-								runId: run.runId,
-								nodeId: node.nodeId,
-								idempotencyKey: `${idempotencyKey}:completed`,
-								status: "integrated",
-								artifacts,
-								result: extracted.result,
-								usage: extracted.usage,
-							})
-							.catch((error) =>
-								this.log(`[Orchestration] Failed to process completion: ${String(error)}`),
-							)
-					}
-					const aborted = async () => {
-						child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
-						child.off(AiCodeOrchestratorEventName.TaskAborted, aborted)
-						await this.orchestrationService?.handleChildEvent({
-							runId: run.runId,
-							nodeId: node.nodeId,
-							idempotencyKey: `${idempotencyKey}:canceled`,
-							status: "canceled",
-							error: { code: "child_canceled", message: "Child task canceled", recoverable: true },
-						})
-					}
-					child.on(AiCodeOrchestratorEventName.TaskCompleted, complete)
-					child.on(AiCodeOrchestratorEventName.TaskAborted, aborted)
-					return {
-						taskId: child.taskId,
-						workspacePath: workspace.path,
-						cancel: async (reason?: string) => {
-							child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
-							child.off(AiCodeOrchestratorEventName.TaskAborted, aborted)
-							child.abortReason = reason as any
-							await child.abortTask()
-						},
-						dispose: async () => {
-							await workerRegistry.release(workspace.workerId, true)
-						},
-					}
-				},
-			}
+			const executor = new AgentRuntime(
+				this,
+				(node) => this.resolveWorkerProfile(node),
+				(event) => this.orchestrationService!.handleChildEvent(event),
+			)
+			this.agentRuntime = executor
 			const reviewer = new ReviewerAdapter(
 				async ({ result }) =>
 					(result.findings ?? []).map((finding) => ({
@@ -1566,6 +1374,25 @@ export class ClineProvider
 					await this.postMessageToWebview({ type: "orchestrationEvent", payload: event })
 					const snapshot = await this.orchestrationService?.getSnapshot(event.runId)
 					if (snapshot) await this.postMessageToWebview({ type: "orchestrationSnapshot", payload: snapshot })
+					const root = this.getCurrentTask()
+					if (root && !root.abort && root.taskId === snapshot?.run.rootTaskId) {
+						if (event.type === "orchestrationCompleted" && snapshot.synthesis) {
+							const summary = snapshot.synthesis.nodeSummaries
+								.map((n) => n.summary)
+								.filter(Boolean)
+								.join("\n\n")
+							await root.say("completion_result", summary || snapshot.synthesis.summary)
+							root.emit(
+								AiCodeOrchestratorEventName.TaskCompleted,
+								root.taskId,
+								root.getTokenUsage(),
+								root.toolUsage,
+							)
+						} else if (event.type === "nodeStatusChanged" && event.payload.status === "failed") {
+							const failed = snapshot.nodes.find((n) => n.nodeId === event.payload.nodeId)
+							if (failed?.error) await root.say("error", failed.title + " — " + failed.error.message)
+						}
+					}
 					if (
 						snapshot &&
 						(event.type === "nodeReport" || event.type === "conflictDetected") &&
@@ -2640,7 +2467,7 @@ export class ClineProvider
 		const mergedAllowedCommands = this.mergeAllowedCommands(allowedCommands)
 		const mergedDeniedCommands = this.mergeDeniedCommands(deniedCommands)
 		const cwd = this.cwd
-		const currentTask = this.getCurrentTask()
+		const currentTask = this.getChatTask()
 
 		// Settings always shows the global profile. Task routing remains available through
 		// currentTaskItem/task history for chat-specific model indicators.
@@ -3371,9 +3198,11 @@ export class ClineProvider
 		})
 
 		await this.addClineToStack(task)
-		task.start().catch((error) => {
-			console.error(`[ClineProvider] Unhandled rejection from task.start():`, error)
-		})
+		if (options.startTask !== false) {
+			task.start().catch((error) => {
+				console.error(`[ClineProvider] Unhandled rejection from task.start():`, error)
+			})
+		}
 
 		this.log(
 			`[createTask] ${task.parentTask ? "child" : "parent"} task ${task.taskId}.${task.instanceId} instantiated`,
@@ -3388,7 +3217,7 @@ export class ClineProvider
 		bypassValidation = false,
 		executionId?: string,
 	): Promise<void> {
-		const task = this.getCurrentTask()
+		const task = this.getChatTask()
 
 		console.log("[cancelTask] received:", {
 			messageTaskId: taskId,
@@ -3444,6 +3273,12 @@ export class ClineProvider
 		}
 
 		if (!task) {
+			return
+		}
+
+		if (task !== this.getCurrentTask() && this.agentRuntime) {
+			const worker = this.agentRuntime.lookup(task)
+			if (worker) await this.orchestrationService?.cancelNode(worker.runId, worker.nodeId, worker.root.taskId)
 			return
 		}
 
