@@ -152,7 +152,7 @@ export function unparsedNativeToolCallFallback(name: string, id: string): ToolUs
 }
 
 export interface TaskOptions extends CreateTaskOptions {
-	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean }>
+	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean; worktreeRoot?: string }>
 	provider: ClineProvider
 	apiConfiguration: ProviderSettings
 	enableCheckpoints?: boolean
@@ -606,6 +606,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					allowWorkerCommands:
 						workerPermissions.allowWorkerCommands && (inherited?.allowWorkerCommands ?? true),
 					allowWorkerMcp: workerPermissions.allowWorkerMcp && (inherited?.allowWorkerMcp ?? true),
+					worktreeRoot: workerPermissions.worktreeRoot,
 				}
 			: inherited
 		this.taskNumber = taskNumber
