@@ -331,8 +331,11 @@ export class OrchestrationService implements OrchestratorService {
 		n.status = reportedStatus
 		n.timestamps[reportedStatus] = Date.now()
 		if (e.result) {
-			n.outputContract = e.result
-			n.artifactRefs = [...new Set(e.result.artifactRefs)]
+			// Only the executor can register patches. Never resolve a path supplied in model output.
+			const artifacts = e.artifacts ?? []
+			n.artifactRefs = artifacts.map((a) => a.ref)
+			n.outputContract = { ...e.result, artifactRefs: n.artifactRefs }
+			if (artifacts.length) s.artifacts = [...(s.artifacts ?? []), ...artifacts]
 		}
 		if (error) n.error = error
 		if (completion && reportedStatus !== "failed")
@@ -394,7 +397,7 @@ export class OrchestrationService implements OrchestratorService {
 		await this.saveEvent(
 			s,
 			"nodeStatusChanged",
-			{ nodeId: n.nodeId, status: reportedStatus, result: e.result, error },
+			{ nodeId: n.nodeId, status: reportedStatus, result: n.outputContract, error },
 			e.idempotencyKey,
 		)
 		if (reportedStatus === "awaiting_review" && this.adapters.review && n.outputContract) {
@@ -427,9 +430,11 @@ export class OrchestrationService implements OrchestratorService {
 		await this.persist(s)
 		await this.dispatch(id)
 	}
-	approveIntegration(id: string, expectedRootTaskId: string) {
+	approveIntegration(id: string, expectedRootTaskId: string, expectedSequence?: number) {
 		return this.enqueueCompletion(id, async () => {
 			const s = await this.require(id, expectedRootTaskId, true)
+			if (expectedSequence !== undefined && s.run.eventSequence !== expectedSequence)
+				throw new Error("Stale integration approval")
 			if (!this.adapters.integration && s.nodes.some((node) => node.status === "ready_to_integrate"))
 				throw new Error("No integration adapter is configured")
 			if (s.pendingApproval !== "integration" || terminalRun.has(s.run.status) || s.run.status === "paused")
@@ -670,6 +675,15 @@ export class OrchestrationService implements OrchestratorService {
 			}
 		}
 	}
+	private nodeArtifacts(s: OrchestrationSnapshot, n: OrchestrationNode) {
+		return n.artifactRefs.map((ref) => {
+			const descriptor = s.artifacts?.find(
+				(a) => a.ref === ref && a.runId === s.run.runId && a.nodeId === n.nodeId && a.attempt === n.attempt,
+			)
+			return descriptor ?? { ref, path: ref, preserved: false }
+		})
+	}
+
 	private async reviewNode(s: OrchestrationSnapshot, n: OrchestrationNode) {
 		if (!this.adapters.review || !n.outputContract || s.run.settingsSnapshot.reviewPolicy === "off") return
 
@@ -677,7 +691,7 @@ export class OrchestrationService implements OrchestratorService {
 			assertRunTransition(s.run.status, "reviewing")
 			s.run.status = "reviewing"
 		}
-		const artifacts = n.artifactRefs.map((ref) => ({ ref, path: ref, preserved: true }))
+		const artifacts = this.nodeArtifacts(s, n)
 		const result = await this.adapters.review.review({
 			run: s.run,
 			node: n,
@@ -731,11 +745,34 @@ export class OrchestrationService implements OrchestratorService {
 		}
 	}
 	private async finishIfReady(s: OrchestrationSnapshot, approved = false) {
-		if (!s.nodes.length || terminalRun.has(s.run.status) || s.run.status === "paused" || s.pendingApproval) return
+		if (
+			!s.nodes.length ||
+			terminalRun.has(s.run.status) ||
+			s.run.status === "paused" ||
+			s.pendingApproval === "plan"
+		)
+			return
+		// Shared workers write directly. There is no patch to approve or Git operation to run.
+		for (const node of s.nodes) {
+			if (node.workspaceMode !== "shared" || node.status !== "ready_to_integrate") continue
+			assertNodeTransition(node.status, "integrated")
+			node.status = "integrated"
+			node.timestamps.integrated = Date.now()
+			await this.saveEvent(
+				s,
+				"nodeStatusChanged",
+				{ nodeId: node.nodeId, status: node.status },
+				`node:${s.run.runId}:${node.nodeId}:${node.attempt}:integrated`,
+			)
+		}
 		const ready = s.nodes.filter((n) => n.status === "ready_to_integrate")
 		if (!ready.length && !s.nodes.every((n) => n.status === "integrated")) return
 		// Approval covers only the nodes ready at this point. Later completions need another approval.
-		if (ready.length && s.run.settingsSnapshot.requireIntegrationApproval && !approved) {
+		if (
+			ready.length &&
+			(s.pendingApproval === "integration" || s.run.settingsSnapshot.requireIntegrationApproval) &&
+			!approved
+		) {
 			s.pendingApproval = "integration"
 			await this.saveEvent(
 				s,
@@ -757,18 +794,12 @@ export class OrchestrationService implements OrchestratorService {
 				const result = await coordinateIntegration({
 					run: s.run,
 					node: n,
-					artifacts: n.artifactRefs.map((ref) => ({ ref, path: ref, preserved: true })),
+					artifacts: this.nodeArtifacts(s, n),
 					adapter: this.adapters.integration,
 					approved: true,
 				})
 				if (terminalRun.has(s.run.status)) return
 				s.integrationResults = [...(s.integrationResults ?? []), result]
-				s.artifacts = [
-					...(s.artifacts ?? []),
-					...n.artifactRefs.map((ref) => ({ ref, path: ref, preserved: true })),
-				].filter(
-					(artifact, index, all) => all.findIndex((candidate) => candidate.ref === artifact.ref) === index,
-				)
 				if (result.status !== "integrated") {
 					s.pendingApproval = "integration"
 					n.conflictRefs.push(...result.conflictRefs)
@@ -790,7 +821,7 @@ export class OrchestrationService implements OrchestratorService {
 						s,
 						"conflictDetected",
 						{ nodeId: n.nodeId, result },
-						`integration:${s.run.runId}:${n.nodeId}:conflict`,
+						`integration:${s.run.runId}:${n.nodeId}:conflict:${s.run.eventSequence}`,
 					)
 					return
 				}
