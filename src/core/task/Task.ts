@@ -137,7 +137,7 @@ const FORCED_CONTEXT_REDUCTION_PERCENT = 75 // Keep 75% of context (remove 25%) 
 const MAX_CONTEXT_WINDOW_RETRIES = 3 // Maximum retries for context window errors
 
 /**
- * Non-streaming native tool calls that fail to parse still need a tool_use
+ * Native tool calls that fail to parse still need a tool_use
  * block, otherwise the model never receives a tool_result for that id.
  */
 export function unparsedNativeToolCallFallback(name: string, id: string): ToolUse {
@@ -491,8 +491,6 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	private providerProfileChangeListener?: (config: { name: string; provider?: string }) => void
 	private readonly isRoleSpecificConfig: boolean
 
-	// Native tool call streaming state (track which index each tool is at)
-	private streamingToolCallIndices: Map<string, number> = new Map()
 	// ts of the partial ask created for a specific native tool call.
 	// Streaming replaces the ToolUse object, so the link cannot live on the block.
 	private partialAskTsByToolCallId: Map<string, number> = new Map()
@@ -1720,6 +1718,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 		this.emit(AiCodeOrchestratorEventName.TaskAskResponded)
 		return result
+	}
+
+	respondToWorkerAsk(ts: number, response: ClineAskResponse, text?: string, executionId?: string): boolean {
+		if (!this.onWorkerAsk || this.abort || this.askResponse !== undefined || this.lastMessageTs !== ts) return false
+		const pending = this.clineMessages.find((m) => m.ts === ts && m.type === "ask" && !m.partial)
+		if (!pending) return false
+		if (pending.ask === "command_output") {
+			if (!executionId || this.terminalProcess?.executionId !== executionId || response === "messageResponse")
+				return false
+			void this.handleTerminalOperation(response === "yesButtonClicked" ? "continue" : "abort", executionId)
+		}
+		this.handleWebviewAskResponse(response, text)
+		return true
 	}
 
 	handleWebviewAskResponse(askResponse: ClineAskResponse, text?: string, images?: string[]) {
@@ -3228,12 +3239,26 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				this.didToolFailInCurrentTurn = false
 				this.presentAssistantMessageLocked = false
 				this.presentAssistantMessageHasPendingUpdates = false
-				// No legacy text-stream tool parser.
-				this.streamingToolCallIndices.clear()
 				this.clearPartialAskBindings()
-				// Clear any leftover streaming tool call state from previous interrupted streams
-				NativeToolCallParser.clearAllStreamingToolCalls()
-				NativeToolCallParser.clearRawChunkState()
+				// Indices and tool IDs are only unique within one response. Another worker
+				// can start, retry or finish a response while this one is still streaming.
+				const toolParser = new NativeToolCallParser()
+				const streamingToolCallIndices = new Map<string, number>()
+				const finishToolCall = (id: string) => {
+					const index = streamingToolCallIndices.get(id)
+					if (index === undefined) return
+					const preview = this.assistantMessageContent[index]
+					const parsed = toolParser.finalizeStreamingToolCall(id)
+					if (parsed) {
+						this.assistantMessageContent[index] = { ...parsed, id }
+					} else if (preview?.type === "tool_use") {
+						// Partial JSON recovery is for display only. Never run a preview.
+						this.assistantMessageContent[index] = unparsedNativeToolCallFallback(preview.name, id)
+					}
+					streamingToolCallIndices.delete(id)
+					this.userMessageContentReady = false
+					this.presentAssistantMessageDetached()
+				}
 
 				await this.diffViewProvider.reset()
 
@@ -3332,7 +3357,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							case "tool_call_partial": {
 								// Process raw tool call chunk through NativeToolCallParser
 								// which handles tracking, buffering, and emits events
-								const events = NativeToolCallParser.processRawChunk({
+								const events = toolParser.processRawChunk({
 									index: chunk.index,
 									id: chunk.id,
 									name: chunk.name,
@@ -3346,7 +3371,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										// Without this check, duplicate tool_use blocks with the same ID would
 										// be added to assistantMessageContent, causing API 400 errors:
 										// "tool_use ids must be unique"
-										if (this.streamingToolCallIndices.has(event.id)) {
+										if (streamingToolCallIndices.has(event.id)) {
 											console.warn(
 												`[Task#${this.taskId}] Ignoring duplicate tool_call_start for ID: ${event.id} (tool: ${event.name})`,
 											)
@@ -3354,7 +3379,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										}
 
 										// Initialize streaming in NativeToolCallParser
-										NativeToolCallParser.startStreamingToolCall(event.id, event.name as ToolName)
+										toolParser.startStreamingToolCall(event.id, event.name as ToolName)
 
 										// Before adding a new tool, finalize any preceding text block
 										// This prevents the text block from blocking tool presentation
@@ -3366,7 +3391,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 										// Track the index where this tool will be stored
 										const toolUseIndex = this.assistantMessageContent.length
-										this.streamingToolCallIndices.set(event.id, toolUseIndex)
+										streamingToolCallIndices.set(event.id, toolUseIndex)
 
 										// Create initial partial tool use
 										const partialToolUse: ToolUse = {
@@ -3385,14 +3410,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										this.presentAssistantMessageDetached()
 									} else if (event.type === "tool_call_delta") {
 										// Process chunk using streaming JSON parser
-										const partialToolUse = NativeToolCallParser.processStreamingChunk(
-											event.id,
-											event.delta,
-										)
+										const partialToolUse = toolParser.processStreamingChunk(event.id, event.delta)
 
 										if (partialToolUse) {
 											// Get the index for this tool call
-											const toolUseIndex = this.streamingToolCallIndices.get(event.id)
+											const toolUseIndex = streamingToolCallIndices.get(event.id)
 											if (toolUseIndex !== undefined) {
 												// Store the ID for native protocol
 												;(partialToolUse as any).id = event.id
@@ -3405,49 +3427,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 											}
 										}
 									} else if (event.type === "tool_call_end") {
-										// Finalize the streaming tool call
-										const finalToolUse = NativeToolCallParser.finalizeStreamingToolCall(event.id)
-
-										// Get the index for this tool call
-										const toolUseIndex = this.streamingToolCallIndices.get(event.id)
-
-										if (finalToolUse) {
-											// Store the tool call ID
-											;(finalToolUse as any).id = event.id
-
-											// Get the index and replace partial with final
-											if (toolUseIndex !== undefined) {
-												this.assistantMessageContent[toolUseIndex] = finalToolUse
-											}
-
-											// Clean up tracking
-											this.streamingToolCallIndices.delete(event.id)
-
-											// Mark that we have new content to process
-											this.userMessageContentReady = false
-
-											// Present the finalized tool call
-											this.presentAssistantMessageDetached()
-										} else if (toolUseIndex !== undefined) {
-											// finalizeStreamingToolCall returned null (malformed JSON or missing args)
-											// Mark the tool as non-partial so it's presented as complete, but execution
-											// will be short-circuited in presentAssistantMessage with a structured tool_result.
-											const existingToolUse = this.assistantMessageContent[toolUseIndex]
-											if (existingToolUse && existingToolUse.type === "tool_use") {
-												existingToolUse.partial = false
-												// Ensure it has the ID for native protocol
-												;(existingToolUse as any).id = event.id
-											}
-
-											// Clean up tracking
-											this.streamingToolCallIndices.delete(event.id)
-
-											// Mark that we have new content to process
-											this.userMessageContentReady = false
-
-											// Present the tool call - validation will handle missing params
-											this.presentAssistantMessageDetached()
-										}
+										finishToolCall(event.id)
 									}
 								}
 								break
@@ -3753,64 +3733,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				// Finalize any remaining streaming tool calls that weren't explicitly ended
 				// This is critical for MCP tools which need tool_call_end events to be properly
 				// converted from ToolUse to McpToolUse via finalizeStreamingToolCall()
-				const finalizeEvents = NativeToolCallParser.finalizeRawChunks()
-				for (const event of finalizeEvents) {
-					if (event.type === "tool_call_end") {
-						// Finalize the streaming tool call
-						const finalToolUse = NativeToolCallParser.finalizeStreamingToolCall(event.id)
-
-						// Get the index for this tool call
-						const toolUseIndex = this.streamingToolCallIndices.get(event.id)
-
-						if (finalToolUse) {
-							// Store the tool call ID
-							;(finalToolUse as any).id = event.id
-
-							// Get the index and replace partial with final
-							if (toolUseIndex !== undefined) {
-								this.assistantMessageContent[toolUseIndex] = finalToolUse
-							}
-
-							// Clean up tracking
-							this.streamingToolCallIndices.delete(event.id)
-
-							// Mark that we have new content to process
-							this.userMessageContentReady = false
-
-							// Present the finalized tool call
-							this.presentAssistantMessageDetached()
-						} else if (toolUseIndex !== undefined) {
-							// finalizeStreamingToolCall returned null (malformed JSON or missing args)
-							// We still need to mark the tool as non-partial so it gets executed
-							// The tool's validation will catch any missing required parameters
-							const existingToolUse = this.assistantMessageContent[toolUseIndex]
-							if (existingToolUse && existingToolUse.type === "tool_use") {
-								existingToolUse.partial = false
-								// Ensure it has the ID for native protocol
-								;(existingToolUse as any).id = event.id
-							}
-
-							// Clean up tracking
-							this.streamingToolCallIndices.delete(event.id)
-
-							// Mark that we have new content to process
-							this.userMessageContentReady = false
-
-							// Present the tool call - validation will handle missing params
-							this.presentAssistantMessageDetached()
-						}
-					}
+				for (const event of toolParser.finalizeRawChunks()) {
+					if (event.type === "tool_call_end") finishToolCall(event.id)
 				}
 
-				// IMPORTANT: Capture partialBlocks AFTER finalizeRawChunks() to avoid double-presentation.
-				// Tools finalized above are already presented, so we only want blocks still partial after finalization.
-				const partialBlocks = this.assistantMessageContent.filter((block) => block.partial)
-				partialBlocks.forEach((block) => (block.partial = false))
-
-				// Can't just do this b/c a tool could be in the middle of executing.
-				// this.assistantMessageContent.forEach((e) => (e.partial = false))
-
-				// No legacy streaming parser to finalize.
+				// Any tool still partial here never received a matching end event.
+				let hadPartialBlocks = false
+				for (const [index, block] of this.assistantMessageContent.entries()) {
+					if (!block.partial) continue
+					hadPartialBlocks = true
+					if (block.type === "tool_use") {
+						this.assistantMessageContent[index] = unparsedNativeToolCallFallback(block.name, block.id ?? "")
+					} else {
+						block.partial = false
+					}
+				}
 
 				// Note: updateApiReqMsg() is now called from within drainStreamInBackgroundToFindAllUsage
 				// to ensure usage data is captured even when the stream is interrupted. The background task
@@ -3980,7 +3917,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				// NOTE: This MUST happen AFTER saving the assistant message to API history.
 				// When new_task is in the batch, it triggers delegation which calls flushPendingToolResultsToHistory().
 				// If the assistant message isn't saved yet, tool_results would appear before tool_use blocks.
-				if (partialBlocks.length > 0) {
+				if (hadPartialBlocks) {
 					// If there is content to update then it will complete and
 					// update `this.userMessageContentReady` to true, which the
 					// boundary below awaits (with no timeout - see the
