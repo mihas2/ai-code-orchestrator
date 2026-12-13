@@ -117,6 +117,30 @@ describe("presentAssistantMessage - approval tool hang fix", () => {
 		})
 	})
 
+	it.each(["execute_command", "use_mcp_tool", "access_mcp_resource", "mcp_tool_use"])(
+		"rejects disabled worker tool %s before approval",
+		async (name) => {
+			mockTask.workerPermissions = { allowWorkerCommands: false, allowWorkerMcp: false }
+			mockTask.didCompleteReadingStream = true
+			mockTask.assistantMessageContent = [
+				{
+					type: name === "mcp_tool_use" ? "mcp_tool_use" : "tool_use",
+					id: "worker_call",
+					name,
+					serverName: "server",
+					toolName: "read",
+					params: { command: "echo test" },
+					nativeArgs: { command: "echo test" },
+					partial: false,
+				},
+			]
+			await presentAssistantMessage(mockTask)
+			expect(mockTask.ask).not.toHaveBeenCalled()
+			expect(mockTask.userMessageContent).toHaveLength(1)
+			expect(JSON.stringify(mockTask.userMessageContent)).toContain("disabled for this worker")
+		},
+	)
+
 	it("should set userMessageContentReady=true via rescue path when stream completes during approval wait", async () => {
 		// Setup: Only ONE tool requiring approval (read_file), NO text block
 		const toolCallId = "tool_call_read_file_1"
