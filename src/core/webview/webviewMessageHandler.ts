@@ -95,8 +95,9 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 	const updateGlobalState = async <K extends keyof GlobalState>(key: K, value: GlobalState[K]) =>
 		await provider.contextProxy.setValue(key, value)
 
+	const chatTask = () => provider.getChatTask?.() ?? provider.getCurrentTask()
 	const getCurrentCwd = () => {
-		return provider.getCurrentTask()?.cwd || provider.cwd
+		return chatTask()?.cwd || provider.cwd
 	}
 
 	/**
@@ -768,7 +769,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "askResponse":
 			{
-				const task = provider.getCurrentTask()
+				const task = chatTask()
 				const messageTaskId = message.taskId
 				const messageInstanceId = message.instanceId
 				const currentTaskId = task?.taskId
@@ -826,7 +827,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// We do NOT re-check getPendingCommandApproval here because the snapshot
 							// is already claimed (moved to claimedCommandApproval). Instead we verify
 							// task identity so we don't write to a replacement task's settings.
-							const chainTask = provider.getCurrentTask()
+							const chainTask = chatTask()
 							if (
 								!chainTask ||
 								chainTask.taskId !== capturedTaskId ||
@@ -840,7 +841,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// --- token validity check BEFORE persistence update ---
 							// Re-verify the original task is still active before writing settings.
 							// If the task changed between getValue and update, discard and skip.
-							const preUpdateTask = provider.getCurrentTask()
+							const preUpdateTask = chatTask()
 							if (
 								!preUpdateTask ||
 								preUpdateTask.taskId !== capturedTaskId ||
@@ -862,7 +863,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// skip setValue (settings were already written, but we avoid committing
 							// state to a new task's context). This is best-effort; the update
 							// already succeeded so we log the residual but don't rollback.
-							const postUpdateTask = provider.getCurrentTask()
+							const postUpdateTask = chatTask()
 							if (
 								!postUpdateTask ||
 								postUpdateTask.taskId !== capturedTaskId ||
@@ -906,7 +907,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
 
 					// After all awaits, re-verify task identity then commit the claimed token.
-					const freshTask = provider.getCurrentTask()
+					const freshTask = chatTask()
 					if (
 						!freshTask ||
 						freshTask.taskId !== message.taskId ||
@@ -939,6 +940,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 				const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
 
+				if (task !== chatTask()) break
 				task?.handleWebviewAskResponse(message.askResponse!, resolved.text, resolved.images)
 			}
 			break
@@ -1043,7 +1045,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "terminalOperation":
 			if (message.terminalOperation) {
-				const currentTask = provider.getCurrentTask()
+				const currentTask = chatTask()
 				if (!currentTask) {
 					console.warn("[webviewMessageHandler] No current task for terminal operation")
 					break
@@ -1574,7 +1576,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			break
 		case "cancelAutoApproval":
 			// Cancel any pending auto-approval timeout for the current task
-			provider.getCurrentTask()?.cancelAutoApprovalTimeout()
+			chatTask()?.cancelAutoApprovalTimeout()
 			break
 		case "allowedCommands": {
 			// Validate and sanitize the commands array
@@ -3175,17 +3177,17 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "queueMessage": {
 			const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
-			provider.getCurrentTask()?.messageQueueService.addMessage(resolved.text, resolved.images)
+			chatTask()?.messageQueueService.addMessage(resolved.text, resolved.images)
 			break
 		}
 		case "removeQueuedMessage": {
-			provider.getCurrentTask()?.messageQueueService.removeMessage(message.text ?? "")
+			chatTask()?.messageQueueService.removeMessage(message.text ?? "")
 			break
 		}
 		case "editQueuedMessage": {
 			if (message.payload) {
 				const { id, text, images } = message.payload as EditQueuedMessagePayload
-				provider.getCurrentTask()?.messageQueueService.updateMessage(id, text, images)
+				chatTask()?.messageQueueService.updateMessage(id, text, images)
 			}
 
 			break
