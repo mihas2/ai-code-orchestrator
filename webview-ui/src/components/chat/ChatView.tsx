@@ -36,6 +36,7 @@ import ChatRow from "./ChatRow"
 import WarningRow from "./WarningRow"
 import { ChatTextArea } from "./ChatTextArea"
 import TaskHeader from "./TaskHeader"
+import WorkerPanel from "./WorkerPanel"
 import ProfileViolationWarning from "./ProfileViolationWarning"
 import { CheckpointWarning } from "./CheckpointWarning"
 import { QueuedMessages } from "./QueuedMessages"
@@ -70,6 +71,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	const {
 		clineMessages: messages,
+		workerOverview,
 		currentTaskId,
 		currentTaskInstanceId,
 		currentTaskItem,
@@ -105,6 +107,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// task, then the extension is in a bad state and needs to be debugged (see
 	// Cline.abort).
 	const task = useMemo(() => messages.at(0), [messages])
+	const workers = workerOverview?.rootTaskId === currentTaskId ? workerOverview : null
+	const runningGroup = workers && !["completed", "failed", "canceled"].includes(workers.status) ? workers : null
 
 	const latestTodos = useMemo(() => {
 		// First check if we have initial todos from the state (for new subtasks)
@@ -764,6 +768,9 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	 */
 	const handleSendMessage = useCallback(
 		(text: string, images: string[]) => {
+			// A coordinator has no model loop to consume queued chat messages.
+			// Keep drafts intact until the group stops. Replies belong to its cards.
+			if (runningGroup) return
 			text = text.trim()
 
 			if (text || images.length > 0) {
@@ -801,7 +808,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				// Mark that user has responded - this prevents any pending auto-approvals.
 				userRespondedRef.current = true
 
-				if (messagesRef.current.length === 0) {
+				if (messagesRef.current.length === 0 || (workers && !clineAskRef.current)) {
 					vscode.postMessage({ type: "newTask", text, images })
 				} else if (clineAskRef.current) {
 					if (clineAskRef.current === "followup") {
@@ -848,6 +855,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		},
 		[
 			handleChatReset,
+			workers,
+			runningGroup,
 			markFollowUpAsAnswered,
 			sendingDisabled,
 			isStreaming,
@@ -2011,6 +2020,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						todos={latestTodos}
 					/>
 
+					{workers && <WorkerPanel key={workers.runId} overview={workers} />}
+
 					{checkpointWarning && (
 						<div className="px-3">
 							<CheckpointWarning warning={checkpointWarning} />
@@ -2196,7 +2207,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				setInputValue={setInputValue}
 				sendingDisabled={sendingDisabled || isProfileDisabled}
 				selectApiConfigDisabled={sendingDisabled && clineAsk !== "api_req_failed"}
-				placeholderText={placeholderText}
+				placeholderText={runningGroup ? t("chat:workers.draft") : placeholderText}
 				selectedImages={selectedImages}
 				setSelectedImages={setSelectedImages}
 				onSend={() => handleSendMessage(inputValue, selectedImages)}
@@ -2210,9 +2221,17 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				mode={mode}
 				setMode={setMode}
 				modeShortcutText={modeShortcutText}
-				isStreaming={isStreaming}
-				onStop={handleStopTask}
-				onEnqueueMessage={handleEnqueueCurrentMessage}
+				isStreaming={!!runningGroup || isStreaming}
+				onStop={
+					runningGroup
+						? () =>
+								vscode.postMessage({
+									type: "orchestrationCancel",
+									orchestrationRunId: runningGroup.runId,
+								})
+						: handleStopTask
+				}
+				onEnqueueMessage={runningGroup ? undefined : handleEnqueueCurrentMessage}
 			/>
 
 			{isProfileDisabled && (
