@@ -1,4 +1,32 @@
 {
+	"workers": {
+		"title": "Subtasks",
+		"running": "Running {{running}}/{{limit}}",
+		"done": "Done {{done}}/{{total}}",
+		"waiting": "Waiting for you {{waiting}}",
+		"stop": "Stop",
+		"stopAll": "Stop all",
+		"reply": "Reply",
+		"proceed": "Continue",
+		"outside": "File outside the workspace",
+		"draft": "Draft your next task. Reply to workers in their cards.",
+		"protected": "Protected file",
+		"approvePlan": "Approve plan",
+		"status": {
+			"planned": "Queued",
+			"blocked": "Blocked",
+			"starting": "Starting",
+			"running": "Running",
+			"waiting": "Needs input",
+			"awaiting_review": "In review",
+			"needs_rework": "Rework",
+			"ready_to_integrate": "Ready to apply",
+			"integrated": "Done",
+			"failed": "Failed",
+			"canceled": "Stopped",
+			"completed": "Completed"
+		}
+	},
 	"greeting": "Welcome to AI Code Orchestrator!",
 	"task": {
 		"title": "Task",
