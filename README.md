@@ -35,6 +35,19 @@ AI Code Orchestrator adapts to the work at hand:
 
 Each role can use its own provider profile and model, set in Settings → Roles independently of the default profile selected in Settings → Providers. A role without its own model uses the model of its profile, and a role without a profile uses the default profile, making it easy to balance capability, speed, and cost across a workflow.
 
+## Optional Git worktrees
+
+Enable **Settings → Roles → Isolate workers with Git worktrees** to run each orchestration worker in a temporary detached Git worktree. This option is off by default, independently of conflict handling. With the option off, workers edit the open folder directly.
+
+- Open the repository root with Git installed and at least one commit. No remote or GitHub account is required.
+- The worker starts from the Git index. Stage any local changes it should see first. Unstaged edits, untracked files and ignored dependencies such as `node_modules` stay in the original folder.
+- With integration approval enabled, choose **View patch** to inspect changes and **Approve** to apply and stage them. With approval off, eligible patches are applied automatically. No commit or push is made by the integration step.
+- Patches are stored under `aico-artifacts` in the repository's Git directory. They can contain source code. Keep them while runs are pending and remove obsolete patches manually when no longer needed.
+
+If Git is missing, the folder is outside Git, the repository has no commits or only a subdirectory is open, the extension warns and uses direct editing. Direct edits are immediately visible and have no patch approval step. Errors creating a worktree in an eligible repository stop that worker instead of silently switching to direct editing.
+
+Worktrees isolate ordinary file edits. They share Git metadata and do not sandbox terminal commands or external tools.
+
 ## Documentation
 
 See the project documentation, including the orchestration specification, in [`apps/docs`](./apps/docs).

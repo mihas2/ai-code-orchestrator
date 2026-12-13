@@ -128,7 +128,7 @@ function normalizeRelative(file: string, cwd: string): string {
 	return relative
 }
 
-function matchesScope(file: string, scope: string): boolean {
+export function matchesScope(file: string, scope: string): boolean {
 	const normalized = scope.replace(/^\.\//, "").replace(/\\/g, "/").replace(/\/$/, "")
 	if (scope === "." || normalized === "") return true
 	if (/[!*?\[\]{}()]/.test(normalized)) return path.matchesGlob(file, normalized)

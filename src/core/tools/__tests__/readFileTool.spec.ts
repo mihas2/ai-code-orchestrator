@@ -13,6 +13,9 @@
  */
 
 import path from "path"
+import fs from "node:fs"
+import os from "node:os"
+import { checkAutoApproval } from "../../auto-approval"
 
 import { isBinaryFile } from "isbinaryfile"
 
@@ -29,15 +32,6 @@ import { extractTextFromFile, addLineNumbers, getSupportedBinaryFormats } from "
 import { readWithIndentation, readWithSlice } from "../../../integrations/misc/indentation-reader"
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
-
-vi.mock("path", async () => {
-	const originalPath = await vi.importActual("path")
-	return {
-		default: originalPath,
-		...originalPath,
-		resolve: vi.fn().mockImplementation((...args) => args.join("/")),
-	}
-})
 
 vi.mock("fs/promises", () => ({
 	readFile: vi.fn(),
@@ -638,6 +632,52 @@ describe("ReadFileTool", () => {
 	})
 
 	describe("approval flow", () => {
+		it("classifies a line range against only the assigned worktree", async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "aico-approval-"))
+			const cwd = path.join(root, "worker")
+			const relative = "internal/olap/plan.go"
+			try {
+				fs.mkdirSync(path.join(cwd, "internal", "olap"), { recursive: true })
+				fs.writeFileSync(path.join(cwd, relative), "package olap")
+				const sibling = path.join(root, "worker-other")
+				fs.mkdirSync(sibling)
+				fs.symlinkSync(sibling, path.join(cwd, "linked"), process.platform === "win32" ? "junction" : "dir")
+				const task = { ...createMockTask(), cwd, workerPermissions: { worktreeRoot: cwd } }
+				const read = async (file: string, worker = true) => {
+					task.ask.mockClear()
+					await readFileTool.execute(
+						{ path: file, offset: 280, limit: 60 },
+						{ ...task, workerPermissions: worker ? task.workerPermissions : undefined } as any,
+						createMockCallbacks(),
+					)
+					const text = task.ask.mock.calls[0][1]
+					const approval = await checkAutoApproval({
+						ask: "tool",
+						text,
+						state: {
+							autoApprovalEnabled: true,
+							alwaysAllowReadOnly: true,
+							alwaysAllowReadOnlyOutsideWorkspace: false,
+						},
+					})
+					return { ...JSON.parse(text), decision: approval.decision }
+				}
+				expect(await read(relative)).toMatchObject({
+					isOutsideWorkspace: false,
+					reason: "(lines 280-339)",
+					decision: "approve",
+				})
+				expect(await read(relative, false)).toMatchObject({ isOutsideWorkspace: true, decision: "ask" })
+				expect(await read("../worker-other/plan.go")).toMatchObject({
+					isOutsideWorkspace: true,
+					decision: "ask",
+				})
+				expect(await read("linked/plan.go")).toMatchObject({ isOutsideWorkspace: true, decision: "ask" })
+			} finally {
+				fs.rmSync(root, { recursive: true, force: true })
+			}
+		})
+
 		it("should approve file read when user clicks yes", async () => {
 			const mockTask = createMockTask()
 			const callbacks = createMockCallbacks()

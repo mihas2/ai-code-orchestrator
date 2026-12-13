@@ -1291,7 +1291,8 @@ export class ClineProvider
 		}
 		if (!this.orchestrationService) {
 			const workerRegistry = new GitWorkerWorkspaceRegistry(this.cwd)
-			// The shared workspace registry coordinates write scopes in the scheduler.
+			const integration = new GitIntegrationAdapter(this.cwd)
+			let fallbackWarningShown = false
 			const executor: OrchestrationExecutor = {
 				// dispatch() applies the per-run limit from settingsSnapshot.
 				maxParallel: 32,
@@ -1323,7 +1324,6 @@ export class ClineProvider
 						followupAutoApproveTimeoutMs: parentState.followupAutoApproveTimeoutMs,
 					}
 
-					const workspace = await workerRegistry.allocate(run.runId, node.nodeId, node.attempt)
 					const route = node.route
 					let selectedProfile: (ProviderSettings & { id?: string; name?: string }) | undefined
 					if (route) {
@@ -1357,51 +1357,72 @@ export class ClineProvider
 							)
 						}
 					}
-					const child = await this.delegateParentAndOpenChild({
-						parentTaskId: parent.taskId,
-						message: [
-							node.title,
-							node.objective,
-							`Acceptance criteria: ${node.inputContract.acceptanceCriteria.join("; ")}`,
-							`Declared file scopes: ${JSON.stringify(node.inputContract.fileScopes)}`,
-							RESULT_CONTRACT_INSTRUCTION,
-						].join("\n\n"),
-						initialTodos: [],
-						mode: node.mode,
-						workspacePath: workspace.path,
-						configuration:
-							selectedProfile && route
-								? (() => {
-										const modelKey =
-											selectedProfile.apiProvider === "openai"
-												? "openAiModelId"
-												: modelIdKeysByProvider[
-														selectedProfile.apiProvider as keyof typeof modelIdKeysByProvider
-													] || "apiModelId"
-										const configuration = { ...selectedProfile }
-										for (const key of modelIdKeys) delete configuration[key]
-										return {
-											...configuration,
-											[modelKey]: route.modelId,
-											currentApiConfigName: selectedProfile.name,
-											// Inherit auto-approval settings from parent
-											...autoApprovalSettings,
-										}
-									})()
-								: (() => {
-										this.log(
-											`[Orchestration executor] Missing resolved configuration for node '${node.nodeId}', role '${node.role}', route=${JSON.stringify(route)}`,
-										)
-										throw new Error(
-											`Unable to create configuration for orchestration node '${node.nodeId}'`,
-										)
-									})(),
-						explicitRole: node.mode,
-						workerPermissions: {
-							allowWorkerCommands: run.settingsSnapshot.allowWorkerCommands,
-							allowWorkerMcp: run.settingsSnapshot.allowWorkerMcp,
-						},
-					})
+					const workspace = await workerRegistry.allocate(
+						run.runId,
+						node.nodeId,
+						node.attempt,
+						run.settingsSnapshot.useWorkerWorktrees === true,
+					)
+					node.workspaceMode = workspace.isolated ? "isolated" : "shared"
+					if (!workspace.isolated && workspace.reason && !fallbackWarningShown) {
+						fallbackWarningShown = true
+						void vscode.window.showWarningMessage(
+							`${workspace.reason}. Workers will edit the open folder directly without patch isolation.`,
+						)
+					}
+					let child: Task
+					try {
+						child = await this.delegateParentAndOpenChild({
+							parentTaskId: parent.taskId,
+							message: [
+								node.title,
+								node.objective,
+								`Acceptance criteria: ${node.inputContract.acceptanceCriteria.join("; ")}`,
+								`Declared file scopes: ${JSON.stringify(node.inputContract.fileScopes)}`,
+								RESULT_CONTRACT_INSTRUCTION,
+								"Edit files only in your assigned working directory. Leave artifactRefs empty.",
+							].join("\n\n"),
+							initialTodos: [],
+							mode: node.mode,
+							workspacePath: workspace.path,
+							configuration:
+								selectedProfile && route
+									? (() => {
+											const modelKey =
+												selectedProfile.apiProvider === "openai"
+													? "openAiModelId"
+													: modelIdKeysByProvider[
+															selectedProfile.apiProvider as keyof typeof modelIdKeysByProvider
+														] || "apiModelId"
+											const configuration = { ...selectedProfile }
+											for (const key of modelIdKeys) delete configuration[key]
+											return {
+												...configuration,
+												[modelKey]: route.modelId,
+												currentApiConfigName: selectedProfile.name,
+												// Inherit auto-approval settings from parent
+												...autoApprovalSettings,
+											}
+										})()
+									: (() => {
+											this.log(
+												`[Orchestration executor] Missing resolved configuration for node '${node.nodeId}', role '${node.role}', route=${JSON.stringify(route)}`,
+											)
+											throw new Error(
+												`Unable to create configuration for orchestration node '${node.nodeId}'`,
+											)
+										})(),
+							explicitRole: node.mode,
+							workerPermissions: {
+								allowWorkerCommands: run.settingsSnapshot.allowWorkerCommands,
+								allowWorkerMcp: run.settingsSnapshot.allowWorkerMcp,
+								worktreeRoot: workspace.isolated ? workspace.path : undefined,
+							},
+						})
+					} catch (error) {
+						await workerRegistry.release(workspace.workerId, true)
+						throw error
+					}
 					node.taskId = child.taskId
 					const complete = async (_taskId: string, usage: TokenUsage) => {
 						child.off(AiCodeOrchestratorEventName.TaskCompleted, complete)
@@ -1451,6 +1472,37 @@ export class ClineProvider
 							})
 							return
 						}
+						let artifacts: import("../orchestration/types").ArtifactDescriptor[] = []
+						try {
+							if (workspace.isolated && extracted.result.status === "completed") {
+								artifacts = await workerRegistry.capture(
+									workspace.workerId,
+									node.inputContract.fileScopes,
+								)
+								const filesChanged = artifacts.flatMap((a) => a.changedFiles ?? [])
+								if (!filesChanged.length && extracted.result.filesChanged.length)
+									throw new Error("Worker reported changes but the Git tree is unchanged")
+								extracted.result = {
+									...extracted.result,
+									filesChanged,
+									artifactRefs: artifacts.map((a) => a.ref),
+								}
+							}
+						} catch (error) {
+							await this.orchestrationService?.handleChildEvent({
+								runId: run.runId,
+								nodeId: node.nodeId,
+								idempotencyKey: `${idempotencyKey}:capture-failed`,
+								status: "failed",
+								usage: extracted.usage,
+								error: {
+									code: "artifact_capture_failed",
+									message: error instanceof Error ? error.message : String(error),
+									recoverable: true,
+								},
+							})
+							return
+						}
 						// Review and integration are decided by the service, independently of the transport result.
 						await this.orchestrationService
 							?.handleChildEvent({
@@ -1458,6 +1510,7 @@ export class ClineProvider
 								nodeId: node.nodeId,
 								idempotencyKey: `${idempotencyKey}:completed`,
 								status: "integrated",
+								artifacts,
 								result: extracted.result,
 								usage: extracted.usage,
 							})
@@ -1513,9 +1566,18 @@ export class ClineProvider
 					await this.postMessageToWebview({ type: "orchestrationEvent", payload: event })
 					const snapshot = await this.orchestrationService?.getSnapshot(event.runId)
 					if (snapshot) await this.postMessageToWebview({ type: "orchestrationSnapshot", payload: snapshot })
+					if (
+						snapshot &&
+						(event.type === "nodeReport" || event.type === "conflictDetected") &&
+						snapshot.pendingApproval === "integration"
+					) {
+						void this.requestPatchApproval(snapshot, integration).catch((error) =>
+							this.log(`[Orchestration] Approval failed: ${String(error)}`),
+						)
+					}
 				},
 				{
-					integration: new GitIntegrationAdapter(this.cwd),
+					integration,
 					review: reviewer,
 					synthesis: new OrchestrationSynthesisAdapter(),
 					route: { resolve: ({ node }) => this.resolveOrchestrationRoute(node) },
@@ -1524,6 +1586,46 @@ export class ClineProvider
 			await this.orchestrationService.recover()
 		}
 		return this.orchestrationService
+	}
+
+	private async requestPatchApproval(
+		snapshot: import("../orchestration/types").OrchestrationSnapshot,
+		integration: GitIntegrationAdapter,
+	) {
+		const { runId, rootTaskId, eventSequence } = snapshot.run
+		const ready = snapshot.nodes.filter((n) => n.status === "ready_to_integrate")
+		const refs = new Set(ready.flatMap((n) => n.artifactRefs))
+		const artifacts = (snapshot.artifacts ?? []).filter((a) => refs.has(a.ref))
+		const files = artifacts.flatMap((a) => a.changedFiles ?? [])
+		const conflict = snapshot.conflicts?.at(-1)
+		const message =
+			conflict && ready.some((n) => conflict.nodeIds.includes(n.nodeId))
+				? conflict.message
+				: `Orchestration: ${ready.map((n) => n.title).join(", ")} — ${files.length} file(s). Apply and stage changes?`
+		const action = await vscode.window.showInformationMessage(
+			message,
+			"Approve",
+			...(files.length ? ["View patch"] : []),
+			"Cancel run",
+		)
+		const current = this.getCurrentTask()
+		if (
+			!current ||
+			(current.rootTaskId ?? current.taskId) !== rootTaskId ||
+			snapshot.run.eventSequence !== eventSequence ||
+			snapshot.pendingApproval !== "integration"
+		)
+			return
+		if (action === "View patch") {
+			const content = (await Promise.all(artifacts.map((a) => integration.preview(a)))).join("\n")
+			await vscode.window.showTextDocument(
+				await vscode.workspace.openTextDocument({ content, language: "diff" }),
+				{ preview: true },
+			)
+			if (snapshot.run.eventSequence === eventSequence) await this.requestPatchApproval(snapshot, integration)
+		} else if (action === "Approve")
+			await this.orchestrationService?.approveIntegration(runId, rootTaskId, eventSequence)
+		else if (action === "Cancel run") await this.orchestrationService?.cancel(runId, rootTaskId)
 	}
 
 	public async postMessageToWebview(message: ExtensionMessage) {

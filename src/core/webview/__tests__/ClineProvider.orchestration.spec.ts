@@ -8,8 +8,16 @@ import type { StartOrchestrationInput } from "../../orchestration/types"
 vi.mock("../../orchestration/workerIsolation", () => ({
 	GitWorkerWorkspaceRegistry: class {
 		constructor(_repository: string) {}
-		async allocate(runId: string, nodeId: string, attempt: number) {
-			return { workerId: `${runId}-${nodeId}-${attempt}`, path: "/isolated/worker", baseHash: "test-base" }
+		async allocate(runId: string, nodeId: string, attempt: number, isolated: boolean) {
+			return {
+				isolated,
+				workerId: `${runId}-${nodeId}-${attempt}`,
+				path: "/isolated/worker",
+				baseHash: "test-base",
+			}
+		}
+		async capture() {
+			return []
 		}
 		async release() {}
 	},
@@ -303,7 +311,7 @@ const resultContract = {
 }
 
 describe("ClineProvider TaskCompleted result boundary", () => {
-	it("extracts completion history and reaches ready_to_integrate with usage", async () => {
+	it.each([true, false])("uses patch approval only for isolated execution (isolated %s)", async (isolated) => {
 		const provider = providerBoundary(true, "orchestrator") as any
 		const child = Object.assign(new EventEmitter(), {
 			taskId: "child",
@@ -335,8 +343,19 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		}))
 		provider.delegateParentAndOpenChild = vi.fn(async () => child)
 		const service = await provider.getOrchestrationService()
-		await service.start({ ...input, settings: { ...settings, requireIntegrationApproval: true } })
+		await service.start({
+			...input,
+			settings: {
+				...settings,
+				conflictPolicy: "isolated",
+				...(isolated ? { useWorkerWorktrees: true } : {}),
+				requireIntegrationApproval: true,
+			},
+		})
 		await service.dispatch("run")
+		expect(provider.delegateParentAndOpenChild.mock.calls[0][0].workerPermissions.worktreeRoot).toBe(
+			isolated ? "/isolated/worker" : undefined,
+		)
 		child.emit(
 			AiCodeOrchestratorEventName.TaskCompleted,
 			"child",
@@ -345,8 +364,14 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		)
 		await new Promise((resolve) => setImmediate(resolve))
 		const snapshot = await service.getSnapshot("run")
-		expect(snapshot.nodes[0].status).toBe("ready_to_integrate")
-		expect(snapshot.nodes[0].outputContract).toEqual({ ...resultContract, filesRead: [], filesChanged: [] })
+		expect(snapshot.nodes[0].status).toBe(isolated ? "ready_to_integrate" : "integrated")
+		if (!isolated) expect(snapshot.run.status).toBe("completed")
+		expect(snapshot.nodes[0].outputContract).toEqual({
+			...resultContract,
+			filesRead: [],
+			filesChanged: [],
+			artifactRefs: [],
+		})
 		expect(snapshot.run.budget.used).toMatchObject({ inputTokens: 7, outputTokens: 3, cost: 0.2 })
 	})
 

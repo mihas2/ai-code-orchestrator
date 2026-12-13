@@ -1,69 +1,164 @@
-import { EventEmitter } from "node:events"
-import { beforeEach, describe, expect, it, vi } from "vitest"
-
-const execFile = vi.hoisted(() => vi.fn())
-
-vi.mock("node:child_process", () => ({ execFile }))
+import { execFile } from "node:child_process"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { promisify } from "node:util"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { GitWorkerWorkspaceRegistry } from "../workerIsolation"
+import { GitIntegrationAdapter } from "../integrationAdapter"
+import { coordinateIntegration } from "../reviewIntegration"
+import type { OrchestrationNode, OrchestrationRun } from "../types"
 
-function respond(error: Error | null, stdout = "") {
-	execFile.mockImplementationOnce((_file, _args, ...rest) => {
-		const callback = rest.at(-1)
-		if (typeof callback === "function") callback(error, { stdout, stderr: "" })
-		return new EventEmitter()
-	})
+const exec = promisify(execFile)
+const scopes = { include: ["src"], exclude: ["src/private"] }
+let cwd: string
+let registry: GitWorkerWorkspaceRegistry
+let adapter: GitIntegrationAdapter
+const workers = new Set<string>()
+const git = async (...args: string[]) => (await exec("git", args, { cwd })).stdout.trim()
+const write = (root: string, file: string, value: string | Buffer) => fs.writeFile(path.join(root, file), value)
+const read = (root: string, file = "src/file.txt") => fs.readFile(path.join(root, file), "utf8")
+
+beforeEach(async () => {
+	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "aico-test-"))
+	registry = new GitWorkerWorkspaceRegistry(cwd)
+	adapter = new GitIntegrationAdapter(cwd)
+})
+afterEach(async () => {
+	vi.unstubAllEnvs()
+	for (const id of workers) await registry.release(id, true)
+	workers.clear()
+	await fs.rm(cwd, { recursive: true, force: true })
+})
+
+async function init() {
+	await git("init")
+	await git("config", "core.autocrlf", "false")
+	await fs.mkdir(path.join(cwd, "src"))
+	await write(cwd, "src/file.txt", "initial\n")
+	await git("add", ".")
+	await git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "init")
 }
+async function allocate(nodeId = "worker") {
+	const worker = await registry.allocate("run", nodeId, 1, true)
+	workers.add(worker.workerId)
+	if (!worker.isolated) throw new Error(worker.reason)
+	return worker
+}
+const input = (nodeId = "worker") => ({
+	run: { runId: "run", settingsSnapshot: { conflictPolicy: "isolated" } } as OrchestrationRun,
+	node: { nodeId, attempt: 1, inputContract: { fileScopes: scopes } } as OrchestrationNode,
+	adapter,
+	approved: true,
+})
 
-describe("GitWorkerWorkspaceRegistry", () => {
-	beforeEach(() => execFile.mockReset())
-
-	it("allocates workspace in main repository", async () => {
-		respond(null, "abc123def456\n")
-		const registry = new GitWorkerWorkspaceRegistry("/repo")
-
-		const workspace = await registry.allocate("run1", "node1", 1)
-
-		expect(workspace.workerId).toBe("run1-node1-1")
-		expect(workspace.path).toBe("/repo") // Main repository, not /tmp
-		expect(workspace.baseHash).toBe("abc123def456")
-		expect(execFile.mock.calls[0][1]).toEqual(["rev-parse", "HEAD"])
+describe("worker workspace selection", () => {
+	it.each(["no Git", "ordinary folder", "unborn HEAD", "subfolder", "opt out"])(
+		"stays in the original folder for %s",
+		async (mode) => {
+			if (mode === "unborn HEAD") await git("init")
+			if (mode === "opt out" || mode === "subfolder") await init()
+			if (mode === "no Git") vi.stubEnv("PATH", cwd)
+			const folder = mode === "subfolder" ? path.join(cwd, "src") : cwd
+			const local = new GitWorkerWorkspaceRegistry(folder)
+			const worker = await local.allocate("run", "worker", 1, mode !== "opt out")
+			expect(worker).toMatchObject({ isolated: false, path: folder })
+			await write(folder, "keep.txt", "mine")
+			await local.release(worker.workerId, true)
+			expect(await read(folder, "keep.txt")).toBe("mine")
+		},
+	)
+	it("allocates only once per attempt and keeps workers with similar IDs separate", async () => {
+		await init()
+		const [a, b, c] = await Promise.all([allocate("a:b"), allocate("a:b"), allocate("a/b")])
+		expect(a).toBe(b)
+		expect(a.path).not.toBe(c.path)
+		expect(a.path).not.toBe(cwd)
+		expect(await registry.capture(a.workerId, scopes)).toEqual([])
+		await registry.release(a.workerId, true)
+		await expect(fs.stat(a.path)).rejects.toMatchObject({ code: "ENOENT" })
+		expect(await read(c.path)).toBe("initial\n")
 	})
+})
 
-	it("returns same workspace for duplicate allocation", async () => {
-		respond(null, "abc123\n")
-		const registry = new GitWorkerWorkspaceRegistry("/repo")
-
-		const ws1 = await registry.allocate("run1", "node1", 1)
-		const ws2 = await registry.allocate("run1", "node1", 1)
-
-		expect(ws1).toBe(ws2)
-		expect(execFile).toHaveBeenCalledTimes(1) // Only one git call
+describe("isolated patches", () => {
+	it("preserves binary and Unicode changes and deletions across cleanup and approval", async () => {
+		await init()
+		const worker = await allocate()
+		const data = Buffer.from([0, 8, 255, 1])
+		await write(worker.path, "src/тест 1.bin", data)
+		await fs.unlink(path.join(worker.path, "src/file.txt"))
+		const artifacts = await registry.capture(worker.workerId, scopes)
+		await registry.release(worker.workerId, true)
+		expect(await git("status", "--porcelain")).toBe("")
+		expect(artifacts[0].resultHash).toMatch(/^[a-f0-9]{64}$/)
+		expect(await adapter.preview(artifacts[0])).toContain("GIT binary patch")
+		const pending = await coordinateIntegration({ ...input(), artifacts, approved: false })
+		expect(pending.status).toBe("blocked")
+		expect(await read(cwd)).toBe("initial\n")
+		const result = await coordinateIntegration({ ...input(), artifacts })
+		expect(result.status, result.message).toBe("integrated")
+		expect(await fs.readFile(path.join(cwd, "src/тест 1.bin"))).toEqual(data)
+		await expect(read(cwd)).rejects.toMatchObject({ code: "ENOENT" })
 	})
-
-	it("sanitizes worker IDs by replacing special characters", async () => {
-		respond(null, "hash\n")
-		const registry = new GitWorkerWorkspaceRegistry("/repo")
-
-		const workspace = await registry.allocate("run@123", "node/456", 1)
-
-		expect(workspace.workerId).toBe("run_123-node_456-1")
+	it("lets a successor extend an integrated file without restaging unrelated edits", async () => {
+		await init()
+		await write(cwd, "mine", "staged\n")
+		await git("add", "mine")
+		await write(cwd, "mine", "unstaged\n")
+		for (const [id, before, after] of [
+			["a", "initial", "first"],
+			["b", "first", "second"],
+		]) {
+			const worker = await allocate(id)
+			expect(await read(worker.path)).toBe(before + "\n")
+			expect(await read(worker.path, "mine")).toBe("staged\n")
+			await write(worker.path, "src/file.txt", after + "\n")
+			const artifacts = await registry.capture(worker.workerId, scopes)
+			expect(artifacts[0].changedFiles).toEqual(["src/file.txt"])
+			const result = await coordinateIntegration({ ...input(id), artifacts })
+			expect(result.status, result.message).toBe("integrated")
+		}
+		expect(await git("show", ":mine")).toBe("staged")
+		expect(await read(cwd, "mine")).toBe("unstaged\n")
+		expect(await read(cwd)).toBe("second\n")
 	})
-
-	it("release is no-op and does not call git", async () => {
-		respond(null, "hash\n")
-		const registry = new GitWorkerWorkspaceRegistry("/repo")
-
-		await registry.allocate("run1", "node1", 1)
-		await registry.release("run1-node1-1")
-
-		expect(execFile).toHaveBeenCalledTimes(1) // Only allocate call
-		expect(registry.get("run1-node1-1")).toBeUndefined()
+	it.each(["other", "src/private"])("rejects undeclared changes to %s", async (file) => {
+		await init()
+		const worker = await allocate()
+		await write(worker.path, file, "hidden\n")
+		await expect(registry.capture(worker.workerId, scopes)).rejects.toThrow("scope_violation")
+		expect(await git("status", "--porcelain")).toBe("")
 	})
-
-	it("get returns undefined for non-existent worker", () => {
-		const registry = new GitWorkerWorkspaceRegistry("/repo")
-
-		expect(registry.get("nonexistent")).toBeUndefined()
-	})
+	it.each(["tampered", "local edit", "staged edit", "wrong node", "new HEAD"])(
+		"preserves the main checkout on %s",
+		async (mode) => {
+			await init()
+			const worker = await allocate()
+			await write(worker.path, "src/file.txt", "agent\n")
+			const artifacts = await registry.capture(worker.workerId, scopes)
+			if (mode === "tampered") await write(cwd, path.join(".git", artifacts[0].ref), "changed")
+			if (mode === "local edit" || mode === "staged edit") await write(cwd, "src/file.txt", "local\n")
+			if (mode === "staged edit") await git("add", ".")
+			if (mode === "new HEAD")
+				await git(
+					"-c",
+					"user.name=Test",
+					"-c",
+					"user.email=test@example.org",
+					"commit",
+					"--allow-empty",
+					"-m",
+					"new",
+				)
+			const original = await read(cwd)
+			const result = await coordinateIntegration({
+				...input(mode === "wrong node" ? "other" : "worker"),
+				artifacts,
+			})
+			expect(result.status).not.toBe("integrated")
+			expect(await read(cwd)).toBe(original)
+		},
+	)
 })

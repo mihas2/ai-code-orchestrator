@@ -450,7 +450,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			const batchFiles = filesToApprove.map((fileResult) => {
 				const relPath = fileResult.path
 				const fullPath = path.resolve(task.cwd, relPath)
-				const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
+				const isOutsideWorkspace = isPathOutsideWorkspace(fullPath, task.workerPermissions?.worktreeRoot)
 				const readablePath = getReadablePath(task.cwd, relPath)
 
 				const lineSnippet = this.getLineSnippet(fileResult.entry!)
@@ -515,7 +515,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			const fileResult = filesToApprove[0]
 			const relPath = fileResult.path
 			const fullPath = path.resolve(task.cwd, relPath)
-			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
+			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath, task.workerPermissions?.worktreeRoot)
 			const lineSnippet = this.getLineSnippet(fileResult.entry!)
 
 			const startLine = this.getStartLine(fileResult.entry!)
@@ -665,7 +665,9 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 		const sharedMessageProps: ClineSayTool = {
 			tool: "readFile",
 			path: getReadablePath(task.cwd, filePath),
-			isOutsideWorkspace: filePath ? isPathOutsideWorkspace(fullPath) : false,
+			isOutsideWorkspace: filePath
+				? isPathOutsideWorkspace(fullPath, task.workerPermissions?.worktreeRoot)
+				: false,
 		}
 		const partialMessage = JSON.stringify({
 			...sharedMessageProps,
@@ -712,7 +714,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			}
 
 			// Request approval for single file
-			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath)
+			const isOutsideWorkspace = isPathOutsideWorkspace(fullPath, task.workerPermissions?.worktreeRoot)
 			let lineSnippet = ""
 			if (entry.lineRanges && entry.lineRanges.length > 0) {
 				const ranges = entry.lineRanges.map((range: LineRange) => `(lines ${range.start}-${range.end})`)
