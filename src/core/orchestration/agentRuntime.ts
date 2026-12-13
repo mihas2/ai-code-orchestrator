@@ -3,12 +3,20 @@ import {
 	AiCodeOrchestratorEventName as Events,
 	type ProviderSettings,
 	type TokenUsage,
+	type WorkerOverview,
+	type WebviewMessage,
 } from "@ai-code-orchestrator/types"
 import { Task } from "../task/Task"
 import type { ClineProvider } from "../webview/ClineProvider"
 import { GitWorkerWorkspaceRegistry } from "./workerIsolation"
 import { extractResultContract, RESULT_CONTRACT_INSTRUCTION } from "./resultContract"
-import type { ChildEvent, ExecutionHandle, OrchestrationExecutor, OrchestrationNode } from "./types"
+import type {
+	ChildEvent,
+	ExecutionHandle,
+	OrchestrationExecutor,
+	OrchestrationNode,
+	OrchestrationSnapshot,
+} from "./types"
 
 type Start = Parameters<OrchestrationExecutor["start"]>[0]
 type Profile = { apiConfiguration: ProviderSettings; name: string }
@@ -20,11 +28,69 @@ type Slot = {
 	view: ClineProvider
 }
 
+// Only retain short previews, never the task prompt, reasoning, API payloads or tool outputs.
+function recentActivity(task: Task, skipTs?: number) {
+	return task.clineMessages
+		.slice(Math.max(1, task.clineMessages.length - 24))
+		.filter(
+			(m) =>
+				m.text &&
+				(m.type === "ask" ? m.ts !== skipTs : ["text", "error", "tool", "command"].includes(m.say ?? "")),
+		)
+		.slice(-6)
+		.map((m) => m.text!.slice(0, 500))
+}
+
+export function describeWorkers(
+	{ run, nodes }: OrchestrationSnapshot,
+	live: ReadonlyMap<string, Task> = new Map(),
+	pending: ReadonlySet<Task> = new Set(),
+	recent: ReadonlyMap<string, string[]> = new Map(),
+): WorkerOverview {
+	return {
+		rootTaskId: run.rootTaskId,
+		runId: run.runId,
+		status: run.status,
+		limit: run.settingsSnapshot.maxParallelWorkers,
+		needsPlanApproval: run.status === "planned" && run.settingsSnapshot.requirePlanApproval,
+		nodes: nodes.map((node) => {
+			const task = live.get(node.nodeId)
+			const ask =
+				task && pending.has(task)
+					? task.clineMessages.find((m) => m.ts === task.lastMessageTs && m.type === "ask" && !m.partial)
+					: undefined
+
+			return {
+				id: node.nodeId,
+				title: node.title,
+				objective: node.objective,
+				mode: node.mode,
+				model: node.route?.modelId,
+				status: node.status !== "running" ? node.status : !task ? "starting" : ask ? "waiting" : "running",
+				taskId: task?.taskId,
+				instanceId: task?.instanceId,
+				activity: task ? recentActivity(task, ask?.ts) : (recent.get(node.nodeId) ?? []),
+				result: node.error?.message ?? node.outputContract?.summary,
+				request: ask && {
+					ts: ask.ts,
+					ask: ask.ask,
+					text: ask.text,
+					isProtected: ask.isProtected,
+					executionId: ask.ask === "command_output" ? task?.terminalProcess?.executionId : undefined,
+				},
+			}
+		}),
+	}
+}
+
 /** Independent task loops, with one chat surface for progress and interactive requests. */
 export class AgentRuntime implements OrchestrationExecutor {
 	readonly maxParallel = 32
 	private readonly slots = new Map<Task, Slot>()
 	private readonly pending = new Set<Task>()
+	private snapshot?: OrchestrationSnapshot
+	private readonly recent = new Map<string, string[]>()
+	private refreshTimer?: ReturnType<typeof setTimeout>
 	private readonly workspaces: GitWorkerWorkspaceRegistry
 	private warned = false
 
@@ -44,19 +110,60 @@ export class AgentRuntime implements OrchestrationExecutor {
 		return write?.length ? write : include.length ? include : ["."]
 	}
 
-	lookup(task: Task) {
-		return this.slots.get(task)
+	observe(snapshot: OrchestrationSnapshot) {
+		if (snapshot.run.rootTaskId !== this.host.getCurrentTask()?.taskId) return
+		if (snapshot.run.runId !== this.snapshot?.run.runId) this.recent.clear()
+		this.snapshot = snapshot
+		this.refresh()
 	}
 
-	foreground(root?: Task) {
-		if (!root) return
-		for (const task of this.pending) if (this.slots.get(task)?.root === root) return task
-		for (const [task, slot] of this.slots) if (slot.root === root) return task
-		return undefined
+	overview(root?: Task): WorkerOverview | null {
+		const snapshot = this.snapshot
+		if (!root || !snapshot || snapshot.run.rootTaskId !== root.taskId) return null
+		const { run } = snapshot
+		const live = new Map<string, Task>()
+		for (const [task, slot] of this.slots) {
+			if (slot.root === root && slot.runId === run.runId) live.set(slot.nodeId, task)
+		}
+		return describeWorkers(snapshot, live, this.pending, this.recent)
 	}
 
+	respond(message: WebviewMessage) {
+		const response = message.askResponse
+		if (response !== "yesButtonClicked" && response !== "noButtonClicked" && response !== "messageResponse")
+			return false
+		if (!message.taskId || !message.instanceId || typeof message.messageTs !== "number") return false
+		for (const task of this.pending) {
+			const slot = this.slots.get(task)
+			if (
+				!slot ||
+				slot.root !== this.host.getCurrentTask() ||
+				slot.root.abort ||
+				slot.runId !== message.orchestrationRunId ||
+				slot.nodeId !== message.orchestrationNodeId ||
+				task.taskId !== message.taskId ||
+				task.instanceId !== message.instanceId
+			)
+				continue
+			if (!task.respondToWorkerAsk(message.messageTs, response, message.text, message.executionId)) return false
+			this.pending.delete(task)
+			this.refresh()
+			return true
+		}
+		return false
+	}
+
+	// Coalesce streaming updates from all workers. Do not send history or switch the active chat.
 	private refresh() {
-		void this.host.postStateToWebview().catch((error) => this.host.log(String(error)))
+		if (this.refreshTimer) return
+		this.refreshTimer = setTimeout(() => {
+			this.refreshTimer = undefined
+			const workerOverview = this.overview(this.host.getCurrentTask())
+			if (workerOverview)
+				void this.host
+					.postMessageToWebview({ type: "orchestrationWorkers", state: { workerOverview } })
+					.catch((error) => this.host.log(String(error)))
+		}, 250)
 	}
 
 	async start({ run, node, idempotencyKey }: Start): Promise<ExecutionHandle> {
@@ -135,6 +242,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 			})
 			node.taskId = task.taskId
 			this.slots.set(task, { root, runId: run.runId, nodeId: node.nodeId, view })
+			this.refresh()
 		} catch (error) {
 			await release()
 			throw error
@@ -217,6 +325,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 			task.off(Events.TaskCompleted, complete)
 			task.off(Events.TaskAborted, aborted)
 			task.off(Events.TaskAskResponded, answered)
+			if (this.snapshot?.run.runId === run.runId) this.recent.set(node.nodeId, recentActivity(task))
 			this.slots.delete(task)
 			this.pending.delete(task)
 			this.refresh()
@@ -258,7 +367,9 @@ export class AgentRuntime implements OrchestrationExecutor {
 	// without activating profiles, writing settings or touching the delegation stack.
 	private workerView(node: OrchestrationNode, profile: Profile, cwd: string, current: () => Task): ClineProvider {
 		const host = this.host
-		const visible = () => this.foreground(host.getCurrentTask()) === current()
+		const update = async () => {
+			if (this.slots.has(current())) this.refresh()
+		}
 		const fixedRole = async (): Promise<never> => {
 			throw new Error("Worker role and profile are fixed for this attempt")
 		}
@@ -275,14 +386,12 @@ export class AgentRuntime implements OrchestrationExecutor {
 			switchRuntimeMode: fixedRole,
 			setProviderProfile: fixedRole,
 			delegateParentAndOpenChild: fixedRole,
-			postStateToWebview: async () => {
-				if (visible()) await host.postStateToWebview()
-			},
-			postStateToWebviewWithoutTaskHistory: async () => {
-				if (visible()) await host.postStateToWebviewWithoutTaskHistory()
-			},
+			postStateToWebview: update,
+			postStateToWebviewWithoutTaskHistory: update,
+			postStateToWebviewWithoutClineMessages: update,
 			postMessageToWebview: async (message) => {
-				if (visible()) await host.postMessageToWebview(message)
+				if (message.type === "interactionRequired") await host.postMessageToWebview(message)
+				else await update()
 			},
 			updateTaskHistory: (item) => host.updateTaskHistory(item, { broadcast: false }),
 		} satisfies Partial<ClineProvider>
