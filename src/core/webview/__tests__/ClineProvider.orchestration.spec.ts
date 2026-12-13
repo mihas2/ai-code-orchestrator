@@ -353,6 +353,9 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			},
 		})
 		await service.dispatch("run")
+		expect(provider.delegateParentAndOpenChild.mock.calls[0][0].workerPermissions.worktreeRoot).toBe(
+			isolated ? "/isolated/worker" : undefined,
+		)
 		child.emit(
 			AiCodeOrchestratorEventName.TaskCompleted,
 			"child",
