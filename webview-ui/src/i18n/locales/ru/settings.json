@@ -64,6 +64,7 @@
 			"contextPolicy": "Контекст",
 			"conflictPolicy": "Обработка конфликтов",
 			"reviewPolicy": "Проверка",
+			"useWorkerWorktrees": "Изолировать агентов через Git worktree",
 			"requirePlanApproval": "Требовать подтверждение плана",
 			"requireIntegrationApproval": "Требовать подтверждение интеграции",
 			"allowWorkerCommands": "Разрешить команды исполнителям",
