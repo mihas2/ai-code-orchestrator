@@ -30,6 +30,25 @@ const event = (sequence: number): any => ({
 })
 
 describe("GlobalStateOrchestrationPersistence", () => {
+	it("propagates a failed write without poisoning queued saves", async () => {
+		const state = stateWith(undefined)
+		const update = state.update
+		let first = true
+		state.update = async (key, value) => {
+			if (first) {
+				first = false
+				throw new Error("storage unavailable")
+			}
+			await update(key, value)
+		}
+		const persistence = new GlobalStateOrchestrationPersistence(state)
+		const failed = persistence.save(snapshot("a"))
+		const queued = persistence.save(snapshot("b"))
+		await expect(failed).rejects.toThrow("storage unavailable")
+		await queued
+		expect(await persistence.load("b")).toEqual(snapshot("b"))
+	})
+
 	it("safely ignores malformed state during load and recovery scan", async () => {
 		const state = stateWith({ schemaVersion: 1, snapshots: { broken: { nope: true } } })
 		const persistence = new GlobalStateOrchestrationPersistence(state)

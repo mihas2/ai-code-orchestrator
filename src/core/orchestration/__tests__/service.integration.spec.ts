@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { GitIntegrationAdapter } from "../integrationAdapter"
 import { parseAndValidatePlan } from "../planner"
 import { OrchestrationService } from "../service"
 import type { OrchestrationPersistence } from "../persistence"
@@ -85,6 +86,116 @@ const node = (nodeId: string, dependsOn: string[] = []) => ({
 })
 
 describe("OrchestrationService integration", () => {
+	it.each([true, false])(
+		"integrates a predecessor before starting its successor (approval %s)",
+		async (requireIntegrationApproval) => {
+			const store = memory()
+			const review = { review: vi.fn(async () => ({ findings: [], artifactRefs: [] })) }
+			const integration = new GitIntegrationAdapter(process.cwd())
+			const apply = vi.spyOn(integration, "integrate")
+			const service = new OrchestrationService(
+				store.persistence,
+				{
+					start: async ({ node }) => ({ taskId: node.nodeId, cancel: async () => undefined }),
+				},
+				undefined,
+				{ review, integration },
+			)
+			const plan = input([node("api"), node("ui", ["api"])])
+			await service.start({
+				...plan,
+				settings: { ...settings, reviewPolicy: "completion", requireIntegrationApproval },
+			})
+			await service.dispatch(plan.runId)
+			for (const [index, nodeId] of ["api", "ui"].entries()) {
+				expect(store.get().run.activeNodeIds).toEqual([nodeId])
+				await service.handleChildEvent({
+					runId: plan.runId,
+					nodeId,
+					idempotencyKey: nodeId,
+					status: requireIntegrationApproval ? "ready_to_integrate" : "integrated",
+					result: result(),
+				})
+				expect(review.review).toHaveBeenCalledTimes(index + 1)
+				if (requireIntegrationApproval) {
+					expect(store.get().pendingApproval).toBe("integration")
+					expect(store.get().conflicts ?? []).toHaveLength(0)
+					expect(apply).toHaveBeenCalledTimes(index)
+					await service.approveIntegration(plan.runId, plan.rootTaskId)
+				}
+				expect(apply).toHaveBeenCalledTimes(index + 1)
+			}
+			expect(store.get().run.status).toBe("completed")
+		},
+	)
+
+	it.each(["failed", "partial"] as const)("blocks dependants after %s and unblocks them on retry", async (status) => {
+		const store = memory()
+		const plan = input([node("api"), node("ui", ["api"])])
+		const service = new OrchestrationService(store.persistence, {
+			start: async ({ node }) => ({ taskId: node.nodeId, cancel: async () => undefined }),
+		})
+		await service.start(plan)
+		await service.dispatch(plan.runId)
+		await service.handleChildEvent({
+			runId: plan.runId,
+			nodeId: "api",
+			idempotencyKey: "first",
+			status: "ready_to_integrate",
+			result: { ...result(), status },
+			usage: { inputTokens: 3 },
+		})
+		expect(store.get().nodes.map((n) => n.status)).toEqual(["failed", "blocked"])
+		expect(store.get().run.budget.used.inputTokens).toBe(3)
+		expect(store.get().pendingApproval).toBeUndefined()
+		await service.retryNode(plan.runId, "api", plan.rootTaskId)
+		await service.handleChildEvent({
+			runId: plan.runId,
+			nodeId: "api",
+			idempotencyKey: "second",
+			status: "integrated",
+			result: result(),
+		})
+		expect(store.get().run.activeNodeIds).toEqual(["ui"])
+		await service.cancel(plan.runId, plan.rootTaskId)
+	})
+
+	it("integrates concurrent completions once each and stops siblings on budget overflow", async () => {
+		for (const exceed of [false, true]) {
+			const store = memory()
+			const plan = input([node("api"), node("ui")])
+			const cancel = vi.fn(async () => undefined)
+			const integration = {
+				check: vi.fn(async () => ({ safe: true, conflicts: [] })),
+				integrate: vi.fn(async () => ({ artifactRefs: [] })),
+			}
+			const service = new OrchestrationService(
+				store.persistence,
+				{ maxParallel: 2, start: async ({ node }) => ({ taskId: node.nodeId, cancel }) },
+				undefined,
+				{ integration },
+			)
+			await service.start(plan)
+			await service.dispatch(plan.runId)
+			await Promise.all(
+				["api", "ui"].map((nodeId) =>
+					service.handleChildEvent({
+						runId: plan.runId,
+						nodeId,
+						idempotencyKey: nodeId,
+						status: "integrated",
+						result: result(),
+						usage: { inputTokens: exceed ? 101 : 1 },
+					}),
+				),
+			)
+			expect(store.get().run.status).toBe(exceed ? "failed" : "completed")
+			expect(integration.integrate).toHaveBeenCalledTimes(exceed ? 0 : 2)
+			expect(cancel).toHaveBeenCalledTimes(exceed ? 1 : 0)
+			expect(store.get().run.activeNodeIds).toEqual([])
+		}
+	})
+
 	it("creates a persisted, approval-gated plan from a user task", async () => {
 		const userTask = JSON.stringify({
 			version: 1,
@@ -129,7 +240,9 @@ describe("OrchestrationService integration", () => {
 		expect(start).toHaveBeenCalledTimes(2)
 		expect(store.get().run.activeNodeIds).toEqual(["api", "ui"])
 		expect(start.mock.calls.map(([call]) => call.node.inputContract.nodeId)).toEqual(["api", "ui"])
-		expect(service.workerHandles.get("api")?.workspacePath).not.toBe(service.workerHandles.get("ui")?.workspacePath)
+		expect(service.getWorkerHandle("integration-run", "api")?.workspacePath).not.toBe(
+			service.getWorkerHandle("integration-run", "ui")?.workspacePath,
+		)
 	})
 
 	it("completes a review-rework-review-integration cycle", async () => {
@@ -219,7 +332,7 @@ describe("OrchestrationService integration", () => {
 		const restarted = new OrchestrationService(store.persistence, { start: vi.fn(), recover })
 		await restarted.recover()
 		expect(recover).toHaveBeenCalledTimes(1)
-		expect(restarted.workerHandles.get("api")?.taskId).toBe("recovered-api")
+		expect(restarted.getWorkerHandle("integration-run", "api")?.taskId).toBe("recovered-api")
 		expect((await restarted.getSnapshot("integration-run")).nodes[0].status).toBe("running")
 	})
 })

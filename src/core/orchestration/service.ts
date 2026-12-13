@@ -69,15 +69,17 @@ export interface OrchestratorService {
 const terminalRun = new Set(["completed", "failed", "canceled"])
 const terminalNode = new Set<NodeStatus>(["integrated", "failed", "canceled"])
 
+const workerKey = (runId: string, nodeId: string) => JSON.stringify([runId, nodeId])
+
 export class OrchestrationService implements OrchestratorService {
 	private snapshots = new Map<string, OrchestrationSnapshot>()
 	private logAggregators = new Map<string, LogAggregator>()
 	private handles = new Map<string, ExecutionHandle>()
 	private watchdogs = new Map<string, ReturnType<typeof setTimeout>>()
-	private eventKeys = new Map<string, Set<string>>()
+	private readonly completions = new Map<string, Promise<void>>()
 	/** Exposed read-only worker registry for lifecycle/recovery diagnostics. */
-	get workerHandles(): ReadonlyMap<string, ExecutionHandle> {
-		return this.handles
+	getWorkerHandle(runId: string, nodeId: string): ExecutionHandle | undefined {
+		return this.handles.get(workerKey(runId, nodeId))
 	}
 
 	constructor(
@@ -183,10 +185,11 @@ export class OrchestrationService implements OrchestratorService {
 			Math.min(s.run.settingsSnapshot.maxParallelWorkers, this.executor.maxParallel ?? 1) -
 				s.run.activeNodeIds.length,
 		)
+		const byId = new Map(s.nodes.map((node) => [node.nodeId, node]))
 		const ready = s.nodes.filter(
 			(n) =>
 				(n.status === "planned" || n.status === "needs_rework") &&
-				n.dependsOn.every((d) => s.nodes.find((x) => x.nodeId === d)?.status === "integrated"),
+				n.dependsOn.every((d) => byId.get(d)?.status === "integrated"),
 		)
 		const selected: OrchestrationNode[] = []
 		const active = s.nodes.filter((node) => s.run.activeNodeIds.includes(node.nodeId))
@@ -202,6 +205,7 @@ export class OrchestrationService implements OrchestratorService {
 			if (!overlaps) selected.push(candidate)
 		}
 		for (const n of selected) {
+			if (terminalRun.has(s.run.status)) break
 			const childLimit = s.run.settingsSnapshot.maxChildTokens
 			if (childLimit !== undefined && n.inputContract.tokenBudget > childLimit) {
 				await this.failNode(s, n, {
@@ -229,6 +233,7 @@ export class OrchestrationService implements OrchestratorService {
 			}
 			assertNodeTransition(n.status, "running")
 			n.status = "running"
+			delete n.error
 			n.attempt++
 			n.timestamps.running = Date.now()
 			try {
@@ -255,7 +260,12 @@ export class OrchestrationService implements OrchestratorService {
 					node: n,
 					idempotencyKey: `${id}:${n.nodeId}:${n.attempt}`,
 				})
-				this.handles.set(n.nodeId, handle)
+				if (terminalRun.has(s.run.status) || n.status !== "running") {
+					if (terminalRun.has(s.run.status)) await handle.cancel("Run stopped during startup")
+					await handle.dispose?.()
+					continue
+				}
+				this.handles.set(workerKey(id, n.nodeId), handle)
 				this.startWatchdog(s, n, handle)
 			} catch (error) {
 				await this.failNode(s, n, {
@@ -265,7 +275,12 @@ export class OrchestrationService implements OrchestratorService {
 				})
 			}
 		}
-		if (s.run.activeNodeIds.length && s.run.status !== "running") {
+		if (
+			s.run.activeNodeIds.length &&
+			s.run.status !== "running" &&
+			!terminalRun.has(s.run.status) &&
+			!s.run.statusBeforePause
+		) {
 			assertRunTransition(s.run.status, "running")
 			s.run.status = "running"
 		}
@@ -273,26 +288,44 @@ export class OrchestrationService implements OrchestratorService {
 		await this.persist(s)
 	}
 
-	async handleChildEvent(e: ChildEvent) {
+	// Serialize completion and approval per run so simultaneous workers cannot apply the same patch twice.
+	private async enqueueCompletion(id: string, operation: () => Promise<void>) {
+		const previous = this.completions.get(id) ?? Promise.resolve()
+		const current = previous.then(operation, operation)
+		this.completions.set(id, current)
+		try {
+			await current
+		} finally {
+			if (this.completions.get(id) === current) this.completions.delete(id)
+		}
+	}
+
+	handleChildEvent(e: ChildEvent) {
+		return this.enqueueCompletion(e.runId, () => this.processChildEvent(e))
+	}
+
+	private async processChildEvent(e: ChildEvent) {
 		const s = await this.require(e.runId),
 			n = s.nodes.find((x) => x.nodeId === e.nodeId)
 		if (!n) throw new Error("Unknown orchestration node")
 		if (s.events.some((x) => x.idempotencyKey === e.idempotencyKey)) return
-		if (terminalRun.has(s.run.status)) return
-		// Child "integrated" means the child completed. Review and integration still
-		// have to run in the orchestrator, so expose it as ready_to_integrate first.
-		const requiresIntegration = !!this.adapters.integration || s.run.settingsSnapshot.requireIntegrationApproval
+		if (terminalRun.has(s.run.status) || n.status !== "running") return
+		const completion = e.status === "integrated" || e.status === "ready_to_integrate"
 		const requiresReview = !!this.adapters.review && s.run.settingsSnapshot.reviewPolicy !== "off"
-		// Keep completion durable as awaiting_review until the review action promotes it.
-		// Integration-only completion skips review and is immediately ready to integrate.
-		const reportedStatus =
-			e.status === "integrated" && requiresReview
-				? "awaiting_review"
-				: e.status === "integrated" && requiresIntegration
-					? "ready_to_integrate"
-					: e.status
-		if (n.status === "integrated" && e.status === "integrated") return
-		this.clearWatchdog(n.nodeId)
+		const requiresIntegration = !!this.adapters.integration || s.run.settingsSnapshot.requireIntegrationApproval
+		let reportedStatus = e.status
+		let error = e.error
+		if (completion) {
+			if (e.result && e.result.status !== "completed") {
+				reportedStatus = "failed"
+				error = { code: `worker_${e.result.status}`, message: e.result.summary, recoverable: true }
+			} else if (requiresReview && !e.result) {
+				reportedStatus = "failed"
+				error = { code: "missing_review_input", message: "Review requires a worker result", recoverable: true }
+			} else if (requiresReview) reportedStatus = "awaiting_review"
+			else if (requiresIntegration) reportedStatus = "ready_to_integrate"
+		}
+		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		assertNodeTransition(n.status, reportedStatus)
 		const reserved = n.inputContract.tokenBudget
 		n.status = reportedStatus
@@ -301,19 +334,19 @@ export class OrchestrationService implements OrchestratorService {
 			n.outputContract = e.result
 			n.artifactRefs = [...new Set(e.result.artifactRefs)]
 		}
-		if (e.error) n.error = e.error
-		if (e.status === "integrated")
+		if (error) n.error = error
+		if (completion && reportedStatus !== "failed")
 			this.recordNodeLog(e.runId, e.nodeId, {
 				status: "completed",
 				timestamp: Date.now(),
 				stdout: e.stdout,
 				stderr: e.stderr,
 			})
-		else if (e.status === "failed")
+		else if (reportedStatus === "failed")
 			this.recordNodeLog(e.runId, e.nodeId, {
 				status: "failed",
 				timestamp: Date.now(),
-				error: e.error?.message,
+				error: error?.message,
 				stdout: e.stdout,
 				stderr: e.stderr,
 			})
@@ -328,7 +361,9 @@ export class OrchestrationService implements OrchestratorService {
 		if (e.usage) reconcileBudget(s.run.budget, reserved, 0, n.usage ?? {})
 		else reconcileBudget(s.run.budget, reserved, 0, {})
 		s.run.activeNodeIds = s.run.activeNodeIds.filter((x) => x !== n.nodeId)
-		this.handles.delete(n.nodeId)
+		const finished = this.getWorkerHandle(e.runId, e.nodeId)
+		this.handles.delete(workerKey(e.runId, e.nodeId))
+		if (finished?.dispose) await finished.dispose().catch(() => console.warn("Worker cleanup failed"))
 		const usedTokens =
 			s.run.budget.used.inputTokens +
 			s.run.budget.used.cachedInputTokens +
@@ -346,6 +381,7 @@ export class OrchestrationService implements OrchestratorService {
 				message: "Reported usage exceeded the hard run budget",
 				recoverable: false,
 			}
+			await this.stopWorkers(s, "Budget exceeded")
 			await this.saveEvent(
 				s,
 				"orchestrationError",
@@ -358,17 +394,24 @@ export class OrchestrationService implements OrchestratorService {
 		await this.saveEvent(
 			s,
 			"nodeStatusChanged",
-			{ status: reportedStatus, result: e.result, error: e.error },
+			{ nodeId: n.nodeId, status: reportedStatus, result: e.result, error },
 			e.idempotencyKey,
 		)
-		if (reportedStatus === "integrated") {
-			await this.acceptCompletedNode(s, n)
-		}
-		if (reportedStatus === "awaiting_review" || reportedStatus === "ready_to_integrate") {
-			if (reportedStatus === "awaiting_review" && this.adapters.review && n.outputContract) {
+		if (reportedStatus === "awaiting_review" && this.adapters.review && n.outputContract) {
+			try {
 				await this.reviewNode(s, n)
-			} else if (reportedStatus === "ready_to_integrate" && s.run.settingsSnapshot.requireIntegrationApproval) {
-				s.pendingApproval = "integration"
+			} catch (cause) {
+				if (!terminalRun.has(s.run.status))
+					await this.failNode(
+						s,
+						n,
+						{
+							code: "review_failed",
+							message: cause instanceof Error ? cause.message : String(cause),
+							recoverable: true,
+						},
+						false,
+					)
 			}
 		}
 		this.blockFailedDependencies(s)
@@ -384,20 +427,27 @@ export class OrchestrationService implements OrchestratorService {
 		await this.persist(s)
 		await this.dispatch(id)
 	}
-	async approveIntegration(id: string, expectedRootTaskId: string) {
-		const s = await this.require(id, expectedRootTaskId, true)
-		if (s.pendingApproval !== "integration") throw new Error("Integration is not awaiting approval")
-		delete s.pendingApproval
-		await this.finishIfReady(s)
-		await this.persist(s)
-		if (!terminalRun.has(s.run.status) && s.run.status !== "paused") await this.dispatch(id)
+	approveIntegration(id: string, expectedRootTaskId: string) {
+		return this.enqueueCompletion(id, async () => {
+			const s = await this.require(id, expectedRootTaskId, true)
+			if (!this.adapters.integration && s.nodes.some((node) => node.status === "ready_to_integrate"))
+				throw new Error("No integration adapter is configured")
+			if (s.pendingApproval !== "integration" || terminalRun.has(s.run.status) || s.run.status === "paused")
+				throw new Error("Integration is not awaiting approval")
+			delete s.pendingApproval
+			await this.finishIfReady(s, true)
+			await this.persist(s)
+			await this.dispatch(id)
+		})
 	}
 	async reviewNodeById(id: string, nid: string) {
 		const s = await this.require(id)
 		const n = s.nodes.find((x) => x.nodeId === nid)
 		if (!n || n.status !== "awaiting_review") throw new Error("Node is not awaiting review")
 		await this.reviewNode(s, n)
+		await this.finishIfReady(s)
 		await this.persist(s)
+		await this.dispatch(id)
 	}
 
 	async retryNode(id: string, nid: string, expectedRootTaskId: string) {
@@ -411,6 +461,13 @@ export class OrchestrationService implements OrchestratorService {
 		)
 			throw new Error("Node cannot be retried or reworked")
 		n.status = "planned"
+		// A retry can unblock a whole chain, including nodes listed before their dependencies.
+		for (const dependent of s.nodes)
+			if (dependent.status === "blocked") {
+				dependent.status = "planned"
+				delete dependent.timestamps.blocked
+			}
+		this.blockFailedDependencies(s)
 		delete n.error
 		await this.persist(s)
 		await this.dispatch(id)
@@ -421,11 +478,15 @@ export class OrchestrationService implements OrchestratorService {
 		if (!n) throw new Error("Unknown orchestration node")
 		if (terminalRun.has(s.run.status) || terminalNode.has(n.status)) return
 		if (n.status !== "running") throw new Error("Node cannot be canceled in its current state")
-		const handle = this.handles.get(nodeId)
+		const key = workerKey(id, nodeId)
+		const handle = this.handles.get(key)
 		if (!handle) throw new Error("Node execution is not available for cancellation")
 		await handle.cancel(reason ?? "Canceled")
-		this.clearWatchdog(nodeId)
-		this.handles.delete(nodeId)
+		if (n.status !== "running") return
+		this.clearWatchdog(key)
+		this.handles.delete(key)
+		await handle.dispose?.()
+		reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
 		n.status = "canceled"
 		n.timestamps.canceled = Date.now()
 		n.error = { code: "canceled", message: reason ?? "Canceled", recoverable: false }
@@ -453,13 +514,34 @@ export class OrchestrationService implements OrchestratorService {
 		s.run.cancellationRequested = true
 		s.run.status = "canceled"
 		s.run.error = { code: "canceled", message: reason ?? "Canceled", recoverable: false }
-		await Promise.all([...this.handles.values()].map((h) => h.cancel(reason)))
-		for (const nodeId of this.watchdogs.keys()) this.clearWatchdog(nodeId)
-		this.handles.clear()
-		s.run.activeNodeIds = []
-		for (const n of s.nodes) if (!terminalNode.has(n.status)) n.status = "canceled"
+		await this.stopWorkers(s, reason)
 		await this.saveEvent(s, "orchestrationError", { status: "canceled", reason }, `run:${id}:canceled`)
 		await this.persist(s)
+	}
+	private async stopWorkers(s: OrchestrationSnapshot, reason?: string) {
+		const handles: ExecutionHandle[] = []
+		for (const nodeId of s.run.activeNodeIds) {
+			const key = workerKey(s.run.runId, nodeId)
+			this.clearWatchdog(key)
+			const handle = this.handles.get(key)
+			if (handle) handles.push(handle)
+			this.handles.delete(key)
+		}
+		s.run.activeNodeIds = []
+		s.run.budget.reservedTokens = 0
+		s.run.budget.reservedCost = 0
+		for (const n of s.nodes) if (!terminalNode.has(n.status)) n.status = "canceled"
+		const stopped = await Promise.allSettled(
+			handles.map(async (handle) => {
+				try {
+					await handle.cancel(reason)
+				} finally {
+					await handle.dispose?.()
+				}
+			}),
+		)
+		if (stopped.some((item) => item.status === "rejected") && s.run.error)
+			s.run.error.message += " (worker cleanup failed)"
 	}
 	async pause(id: string) {
 		const s = await this.require(id)
@@ -474,6 +556,7 @@ export class OrchestrationService implements OrchestratorService {
 		if (s.run.status !== "paused") throw new Error("Run is not paused")
 		s.run.status = s.run.statusBeforePause ?? "planned"
 		delete s.run.statusBeforePause
+		await this.finishIfReady(s)
 		await this.persist(s)
 		await this.dispatch(id)
 	}
@@ -487,10 +570,10 @@ export class OrchestrationService implements OrchestratorService {
 					throw new Error("Invalid persisted orchestration snapshot")
 				this.snapshots.set(s.run.runId, s)
 				for (const n of s.nodes)
-					if (n.status === "running" && !this.handles.has(n.nodeId)) {
+					if (n.status === "running" && !this.handles.has(workerKey(s.run.runId, n.nodeId))) {
 						const h = await this.executor.recover?.(s.run, n)
 						if (h) {
-							this.handles.set(n.nodeId, h)
+							this.handles.set(workerKey(s.run.runId, n.nodeId), h)
 							this.startWatchdog(s, n, h)
 						} else
 							await this.failNode(s, n, {
@@ -508,15 +591,17 @@ export class OrchestrationService implements OrchestratorService {
 	}
 
 	private startWatchdog(s: OrchestrationSnapshot, n: OrchestrationNode, handle: ExecutionHandle) {
-		this.clearWatchdog(n.nodeId)
+		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		const timeoutMs = s.run.settingsSnapshot.timeoutMs
 		if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return
 		const timer = setTimeout(async () => {
-			this.watchdogs.delete(n.nodeId)
+			this.watchdogs.delete(workerKey(s.run.runId, n.nodeId))
 			if (n.status !== "running" || !s.run.activeNodeIds.includes(n.nodeId)) return
 			try {
 				await handle.cancel("orchestration timeout")
-				this.handles.delete(n.nodeId)
+				if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
+				await handle.dispose?.()
+				this.handles.delete(workerKey(s.run.runId, n.nodeId))
 				await this.failNode(s, n, {
 					code: "timeout",
 					message: `Node produced no child event within ${timeoutMs}ms`,
@@ -533,7 +618,7 @@ export class OrchestrationService implements OrchestratorService {
 				await this.persist(s)
 			}
 		}, timeoutMs)
-		this.watchdogs.set(n.nodeId, timer)
+		this.watchdogs.set(workerKey(s.run.runId, n.nodeId), timer)
 	}
 	private clearWatchdog(nodeId: string) {
 		const timer = this.watchdogs.get(nodeId)
@@ -546,7 +631,7 @@ export class OrchestrationService implements OrchestratorService {
 		error: OrchestrationNode["error"],
 		releaseReservation = true,
 	) {
-		this.clearWatchdog(n.nodeId)
+		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		n.status = "failed"
 		n.error = error
 		n.timestamps.failed = Date.now()
@@ -565,31 +650,30 @@ export class OrchestrationService implements OrchestratorService {
 		)
 	}
 	private blockFailedDependencies(s: OrchestrationSnapshot) {
-		for (const n of s.nodes)
-			if (
-				n.status === "planned" &&
-				n.dependsOn.some((d) => {
-					const dependencyStatus = s.nodes.find((x) => x.nodeId === d)?.status
-					return (
-						dependencyStatus === "failed" ||
-						dependencyStatus === "blocked" ||
-						dependencyStatus === "canceled"
-					)
-				})
-			) {
+		const unavailable = new Set(
+			s.nodes.filter((n) => ["failed", "blocked", "canceled"].includes(n.status)).map((n) => n.nodeId),
+		)
+		let changed = true
+		while (changed && unavailable.size) {
+			changed = false
+			for (const n of s.nodes) {
+				if (n.status !== "planned" || !n.dependsOn.some((id) => unavailable.has(id))) continue
 				n.status = "blocked"
 				n.timestamps.blocked = Date.now()
+				unavailable.add(n.nodeId)
+				changed = true
 				this.recordNodeLog(s.run.runId, n.nodeId, {
 					status: "rejected",
 					timestamp: n.timestamps.blocked,
 					reason: "Blocked by failed dependency",
 				})
 			}
+		}
 	}
 	private async reviewNode(s: OrchestrationSnapshot, n: OrchestrationNode) {
 		if (!this.adapters.review || !n.outputContract || s.run.settingsSnapshot.reviewPolicy === "off") return
-		if (n.reviewRefs.some((ref) => ref.startsWith("finding:") && ref.includes(`:${n.nodeId}:`))) return
-		if (s.run.status === "running") {
+
+		if (s.run.status === "running" && !s.run.activeNodeIds.length) {
 			assertRunTransition(s.run.status, "reviewing")
 			s.run.status = "reviewing"
 		}
@@ -601,6 +685,7 @@ export class OrchestrationService implements OrchestratorService {
 			artifacts,
 			idempotencyKey: `review:${s.run.runId}:${n.nodeId}:${n.attempt}`,
 		})
+		if (terminalRun.has(s.run.status)) return
 		s.findings = [...(s.findings ?? []), ...result.findings]
 		n.reviewRefs.push(...result.findings.map((f) => f.id))
 		for (const finding of result.findings)
@@ -638,38 +723,45 @@ export class OrchestrationService implements OrchestratorService {
 			assertNodeTransition(n.status, "ready_to_integrate")
 			n.status = "ready_to_integrate"
 			n.timestamps.ready_to_integrate = Date.now()
-			if (s.run.settingsSnapshot.requireIntegrationApproval) s.pendingApproval = "integration"
+
 			if (s.run.status === "reviewing") {
 				assertRunTransition(s.run.status, "integrating")
 				s.run.status = "integrating"
 			}
 		}
 	}
-	private async acceptCompletedNode(s: OrchestrationSnapshot, n: OrchestrationNode) {
-		if (!this.adapters.review || !n.outputContract || s.run.settingsSnapshot.reviewPolicy === "off") return
-		if (n.reviewRefs.length) return
-		if (s.run.status === "running") {
-			assertRunTransition(s.run.status, "reviewing")
-			s.run.status = "reviewing"
-		}
-		await this.reviewNode(s, n)
-	}
-	private async finishIfReady(s: OrchestrationSnapshot) {
-		if (!s.nodes.length || !s.nodes.every((n) => n.status === "ready_to_integrate" || n.status === "integrated"))
+	private async finishIfReady(s: OrchestrationSnapshot, approved = false) {
+		if (!s.nodes.length || terminalRun.has(s.run.status) || s.run.status === "paused" || s.pendingApproval) return
+		const ready = s.nodes.filter((n) => n.status === "ready_to_integrate")
+		if (!ready.length && !s.nodes.every((n) => n.status === "integrated")) return
+		// Approval covers only the nodes ready at this point. Later completions need another approval.
+		if (ready.length && s.run.settingsSnapshot.requireIntegrationApproval && !approved) {
+			s.pendingApproval = "integration"
+			await this.saveEvent(
+				s,
+				"nodeReport",
+				{ pendingApproval: "integration", nodeIds: ready.map((n) => n.nodeId) },
+				`approval:${s.run.runId}:${s.run.eventSequence}`,
+			)
 			return
+		}
+		// A review-only service exposes ready nodes to its caller without applying artifacts.
+		if (ready.length && !this.adapters.integration) return
 		if (s.run.status !== "integrating") {
 			assertRunTransition(s.run.status, "integrating")
 			s.run.status = "integrating"
 		}
 		if (this.adapters.integration) {
-			for (const n of s.nodes.filter((x) => x.status === "ready_to_integrate")) {
+			for (const n of ready) {
+				if (terminalRun.has(s.run.status)) return
 				const result = await coordinateIntegration({
 					run: s.run,
 					node: n,
 					artifacts: n.artifactRefs.map((ref) => ({ ref, path: ref, preserved: true })),
 					adapter: this.adapters.integration,
-					approved: !s.pendingApproval,
+					approved: true,
 				})
+				if (terminalRun.has(s.run.status)) return
 				s.integrationResults = [...(s.integrationResults ?? []), result]
 				s.artifacts = [
 					...(s.artifacts ?? []),
@@ -678,6 +770,7 @@ export class OrchestrationService implements OrchestratorService {
 					(artifact, index, all) => all.findIndex((candidate) => candidate.ref === artifact.ref) === index,
 				)
 				if (result.status !== "integrated") {
+					s.pendingApproval = "integration"
 					n.conflictRefs.push(...result.conflictRefs)
 					s.conflicts = [
 						...(s.conflicts ?? []),
@@ -712,13 +805,9 @@ export class OrchestrationService implements OrchestratorService {
 					`node:${s.run.runId}:${n.nodeId}:${n.attempt}:integrated`,
 				)
 			}
-		} else if (s.nodes.some((n) => n.status === "ready_to_integrate")) {
-			if (s.run.settingsSnapshot.requireIntegrationApproval) {
-				s.pendingApproval = "integration"
-				return
-			}
-			throw new Error("No integration adapter is configured; artifacts were preserved")
 		}
+		// Integration unlocks successors immediately. Only synthesis needs the entire DAG.
+		if (!s.nodes.every((n) => n.status === "integrated")) return
 		assertRunTransition(s.run.status, "synthesizing")
 		s.run.status = "synthesizing"
 		s.synthesis = await synthesizeSnapshot(s, this.adapters.synthesis)

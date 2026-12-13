@@ -71,6 +71,32 @@ function memory() {
 afterEach(() => vi.useRealTimers())
 
 describe("OrchestrationService watchdog", () => {
+	it("keeps the other run's handle and timeout when node IDs match", async () => {
+		vi.useFakeTimers()
+		const stopped: string[] = []
+		const service = new OrchestrationService(
+			{ ...memory().persistence, load: async () => undefined },
+			{
+				start: async ({ run }) => ({
+					taskId: run.runId,
+					cancel: async () => {
+						stopped.push(run.runId)
+					},
+				}),
+			},
+		)
+		for (const runId of ["a", "b"]) {
+			await service.start({ ...input(), runId })
+			await service.dispatch(runId)
+		}
+		await service.cancel("a", "root")
+		expect(stopped).toEqual(["a"])
+		expect(service.getWorkerHandle("b", "node")?.taskId).toBe("b")
+		await vi.advanceTimersByTimeAsync(100)
+		expect(stopped).toEqual(["a", "b"])
+		expect((await service.getSnapshot("b")).nodes[0].error?.code).toBe("timeout")
+	})
+
 	it("fails a silent node after timeout and cancels its execution handle", async () => {
 		vi.useFakeTimers()
 		const store = memory()
