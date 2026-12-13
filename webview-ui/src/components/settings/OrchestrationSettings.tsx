@@ -68,6 +68,7 @@ export function OrchestrationSettings({
 				</div>
 				<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 					{[
+						["useWorkerWorktrees", "useWorkerWorktrees"],
 						["requirePlanApproval", "requirePlanApproval"],
 						["requireIntegrationApproval", "requireIntegrationApproval"],
 						["allowWorkerCommands", "allowWorkerCommands"],
@@ -79,7 +80,11 @@ export function OrchestrationSettings({
 								checked={Boolean(value[key as keyof OrchestrationSettings])}
 								onCheckedChange={(checked) => set(key as keyof OrchestrationSettings, checked === true)}
 							/>
-							{t(`settings:roles.fields.${label}`)}
+							{key === "useWorkerWorktrees"
+								? t("settings:roles.fields.useWorkerWorktrees", {
+										defaultValue: "Isolate workers with Git worktrees",
+									})
+								: t(`settings:roles.fields.${label}`)}
 						</label>
 					))}
 				</div>
