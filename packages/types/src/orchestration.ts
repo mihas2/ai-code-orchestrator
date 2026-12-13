@@ -47,6 +47,8 @@ export const orchestrationSettingsSchema = z.object({
 	contextPolicy: orchestrationContextPolicySchema.default("balanced"),
 	conflictPolicy: orchestrationConflictPolicySchema.default("stop"),
 	reviewPolicy: orchestrationReviewPolicySchema.default("completion"),
+	// Absent in older settings. Only an explicit true enables worktree creation.
+	useWorkerWorktrees: z.boolean().optional(),
 	requirePlanApproval: z.boolean().default(false),
 	requireIntegrationApproval: z.boolean().default(true),
 	allowWorkerCommands: z.boolean().default(false),
@@ -94,5 +96,7 @@ export function resolveModelRoute(input: ResolveModelRouteInput): ModelRoute {
 	}
 }
 
-export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = orchestrationSettingsSchema.parse({})
+export const DEFAULT_ORCHESTRATION_SETTINGS: OrchestrationSettings = orchestrationSettingsSchema.parse({
+	useWorkerWorktrees: false,
+})
 export const DEFAULT_PROFILE_ROLE_MODEL_SETTINGS: ProfileRoleModelSettings = profileRoleModelSettingsSchema.parse({})
