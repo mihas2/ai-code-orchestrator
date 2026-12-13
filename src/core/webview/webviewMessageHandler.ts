@@ -576,6 +576,9 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			await provider.postStateToWebview()
 			break
 		}
+		case "orchestrationWorkerResponse":
+			if (!provider.respondToWorker(message)) provider.log("[Orchestration] Ignored stale worker response")
+			break
 		case "orchestrationOpenTask":
 		case "orchestrationViewDiff": {
 			const runId = message.orchestrationRunId
