@@ -307,6 +307,16 @@ export class OrchestrationService implements OrchestratorService {
 			s.run.status = "running"
 		}
 		this.blockFailedDependencies(s)
+		// If another sibling finishes after a cancellation, full synthesis is
+		// impossible. Close the run once all independent work has drained.
+		if (
+			!terminalRun.has(s.run.status) &&
+			s.nodes.some((n) => n.status === "canceled") &&
+			s.nodes.every((n) => terminalNode.has(n.status) || n.status === "blocked")
+		) {
+			await this.cancel(id, s.run.rootTaskId)
+			return
+		}
 		await this.persist(s)
 	}
 
@@ -500,21 +510,29 @@ export class OrchestrationService implements OrchestratorService {
 		await this.persist(s)
 		await this.dispatch(id)
 	}
-	async cancelNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
+	cancelNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
+		return this.enqueueCompletion(id, () => this.stopNode(id, nodeId, expectedRootTaskId, reason))
+	}
+
+	private async stopNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
 		const s = await this.require(id, expectedRootTaskId, true)
 		const n = s.nodes.find((node) => node.nodeId === nodeId)
 		if (!n) throw new Error("Unknown orchestration node")
 		if (terminalRun.has(s.run.status) || terminalNode.has(n.status)) return
-		if (n.status !== "running") throw new Error("Node cannot be canceled in its current state")
-		const key = workerKey(id, nodeId)
-		const handle = this.handles.get(key)
-		if (!handle) throw new Error("Node execution is not available for cancellation")
-		await handle.cancel(reason ?? "Canceled")
-		if (n.status !== "running") return
-		this.clearWatchdog(key)
-		this.handles.delete(key)
-		await handle.dispose?.()
-		reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
+		if (n.status === "running") {
+			const key = workerKey(id, nodeId)
+			const handle = this.handles.get(key)
+			if (!handle) throw new Error("Node execution is not available for cancellation")
+			await handle.cancel(reason ?? "Canceled")
+			if (n.status !== "running") return
+			this.clearWatchdog(key)
+			this.handles.delete(key)
+			await handle.dispose?.()
+			if (terminalRun.has(s.run.status)) return
+			reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
+		} else if (n.status !== "planned" && n.status !== "needs_rework") {
+			throw new Error("Node cannot be canceled in its current state")
+		}
 		n.status = "canceled"
 		n.timestamps.canceled = Date.now()
 		n.error = { code: "canceled", message: reason ?? "Canceled", recoverable: false }
@@ -534,7 +552,7 @@ export class OrchestrationService implements OrchestratorService {
 			`node:${id}:${nodeId}:${n.attempt}:canceled`,
 		)
 		await this.persist(s)
-		if (!terminalRun.has(s.run.status)) await this.dispatch(id)
+		if (!terminalRun.has(s.run.status)) await this.dispatchReady(id)
 	}
 	async cancel(id: string, expectedRootTaskId: string, reason?: string) {
 		const s = await this.require(id, expectedRootTaskId, true)
