@@ -1416,6 +1416,7 @@ export class ClineProvider
 							workerPermissions: {
 								allowWorkerCommands: run.settingsSnapshot.allowWorkerCommands,
 								allowWorkerMcp: run.settingsSnapshot.allowWorkerMcp,
+								worktreeRoot: workspace.isolated ? workspace.path : undefined,
 							},
 						})
 					} catch (error) {
