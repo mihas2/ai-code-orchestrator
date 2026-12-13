@@ -455,6 +455,8 @@ describe("OrchestrationService", () => {
 		await service.dispatch("r")
 		expect(start).toHaveBeenCalledTimes(2)
 		expect(store.get().run.activeNodeIds).toEqual(["a", "b"])
-		expect(service.workerHandles.get("a")?.workspacePath).not.toBe(service.workerHandles.get("b")?.workspacePath)
+		expect(service.getWorkerHandle("r", "a")?.workspacePath).not.toBe(
+			service.getWorkerHandle("r", "b")?.workspacePath,
+		)
 	})
 })
