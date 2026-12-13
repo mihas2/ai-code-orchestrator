@@ -113,6 +113,7 @@ export interface OrchestrationNode {
 	nodeId: string
 	runId: string
 	taskId?: string
+	workspaceMode?: "shared" | "isolated"
 	role: string
 	mode: string
 	title: string
@@ -208,6 +209,7 @@ export interface StartOrchestrationInput {
 	now?: number
 }
 export interface ChildEvent {
+	artifacts?: ArtifactDescriptor[]
 	runId: string
 	nodeId: string
 	idempotencyKey: string
@@ -244,6 +246,8 @@ export interface OrchestrationExecutor {
 	}): Promise<ReviewFinding[]>
 }
 export interface ArtifactDescriptor {
+	baseTree?: string
+	changedFiles?: string[]
 	ref: string
 	path: string
 	baseHash?: string
