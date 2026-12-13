@@ -95,6 +95,7 @@ export interface ExtensionMessage {
 		| "fileContent"
 		| "orchestrationSnapshot"
 		| "orchestrationEvent"
+		| "orchestrationWorkers"
 	text?: string
 	/** For fileContent: { path, content, error? } */
 	fileContent?: { path: string; content: string | null; error?: string }
@@ -230,6 +231,28 @@ export interface OpenAiCodexRateLimitsMessage {
 	error?: string
 }
 
+/** Bounded presentation data. Never forward a worker's entire conversation into the root chat. */
+export interface WorkerOverview {
+	rootTaskId: string
+	runId: string
+	status: string
+	limit: number
+	needsPlanApproval: boolean
+	nodes: Array<{
+		id: string
+		title: string
+		objective: string
+		mode: string
+		model?: string
+		status: string
+		taskId?: string
+		instanceId?: string
+		activity: string[]
+		result?: string
+		request?: Pick<ClineMessage, "ts" | "ask" | "text" | "isProtected"> & { executionId?: string }
+	}>
+}
+
 export type ExtensionState = Pick<
 	GlobalSettings,
 	| "currentApiConfigName"
@@ -299,6 +322,7 @@ export type ExtensionState = Pick<
 	lockApiConfigAcrossModes?: boolean
 	version: string
 	clineMessages: ClineMessage[]
+	workerOverview?: WorkerOverview | null
 	currentTaskId?: string
 	currentTaskInstanceId?: string
 	currentTaskItem?: HistoryItem
@@ -548,6 +572,7 @@ export interface WebviewMessage {
 		| "orchestrationPause"
 		| "orchestrationResume"
 		| "orchestrationCancel"
+		| "orchestrationWorkerResponse"
 		| "orchestrationRetry"
 		| "orchestrationReview"
 		| "orchestrationOpenTask"
