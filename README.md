@@ -35,6 +35,12 @@ AI Code Orchestrator adapts to the work at hand:
 
 Each role can use its own provider profile and model, set in Settings → Roles independently of the default profile selected in Settings → Providers. A role without its own model uses the model of its profile, and a role without a profile uses the default profile, making it easy to balance capability, speed, and cost across a workflow.
 
+## Parallel workers
+
+The orchestrator plans once and starts independent tasks up to the **Max parallel workers** setting. Each worker uses its assigned role, profile and model. The chat shows one worker at a time. When several workers need input, their requests take turns in the chat. Other workers keep running. Stopping the displayed worker cancels that node. Closing the root task cancels the run.
+
+Dependencies must finish integration before their successors start. Writers with overlapping declared paths wait for one another. A missing write scope falls back to the included paths, then to the whole workspace. Scope scheduling does not sandbox file operations or shell commands. Parallel execution works without Git.
+
 ## Optional Git worktrees
 
 Enable **Settings → Roles → Isolate workers with Git worktrees** to run each orchestration worker in a temporary detached Git worktree. This option is off by default, independently of conflict handling. With the option off, workers edit the open folder directly.
