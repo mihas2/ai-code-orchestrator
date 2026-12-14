@@ -100,7 +100,16 @@ export function describeWorkers(
 				objective: node.objective,
 				mode: node.mode,
 				model: node.route?.modelId,
-				status: node.status !== "running" ? node.status : !task ? "starting" : ask ? "waiting" : "running",
+				status:
+					node.status === "integrated" && node.outputContract?.status === "partial"
+						? "partial"
+						: node.status !== "running"
+							? node.status
+							: !task
+								? "starting"
+								: ask
+									? "waiting"
+									: "running",
 				taskId: task?.taskId,
 				instanceId: task?.instanceId,
 				context: task?.workerContext ?? contexts.get(node.nodeId),
@@ -112,7 +121,11 @@ export function describeWorkers(
 							})
 						: undefined,
 				activity: task ? recentActivity(task, ask?.ts) : (recent.get(node.nodeId) ?? []),
-				result: node.error?.message ?? node.outputContract?.summary,
+				result:
+					node.error?.message ??
+					[node.outputContract?.summary, ...(node.outputContract?.openQuestions ?? [])]
+						.filter(Boolean)
+						.join("\n\n"),
 				request: ask && {
 					ts: ask.ts,
 					ask: ask.ask,
@@ -131,6 +144,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 	private readonly slots = new Map<Task, Slot>()
 	private readonly pending = new Set<Task>()
 	private snapshot?: OrchestrationSnapshot
+	private previous: WorkerOverview["nodes"] = []
 	private readonly recent = new Map<string, Activity>()
 	private readonly contexts = new Map<string, Task["workerContext"]>()
 	private refreshTimer?: ReturnType<typeof setTimeout>
@@ -156,6 +170,13 @@ export class AgentRuntime implements OrchestrationExecutor {
 	observe(snapshot: OrchestrationSnapshot) {
 		if (snapshot.run.rootTaskId !== this.host.getCurrentTask()?.taskId) return
 		if (snapshot.run.runId !== this.snapshot?.run.runId) {
+			const past = this.snapshot
+			if (snapshot.run.toolCallId && past?.run.toolCallId && past.run.rootTaskId === snapshot.run.rootTaskId) {
+				const old = describeWorkers(past, new Map(), new Set(), this.recent, this.contexts)
+				this.previous.unshift(
+					...old.nodes.map((node) => ({ ...node, previous: true, id: old.runId + ":" + node.id })),
+				)
+			} else this.previous = []
 			this.recent.clear()
 			this.contexts.clear()
 		}
@@ -171,7 +192,9 @@ export class AgentRuntime implements OrchestrationExecutor {
 		for (const [task, slot] of this.slots) {
 			if (slot.root === root && slot.runId === run.runId) live.set(slot.nodeId, task)
 		}
-		return describeWorkers(snapshot, live, this.pending, this.recent, this.contexts)
+		const overview = describeWorkers(snapshot, live, this.pending, this.recent, this.contexts)
+		overview.nodes.push(...this.previous)
+		return overview
 	}
 
 	respond(message: WebviewMessage) {
