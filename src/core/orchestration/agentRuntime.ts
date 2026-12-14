@@ -32,6 +32,8 @@ type Activity = WorkerOverview["nodes"][number]["activity"]
 const visibleKinds = new Set([
 	"text",
 	"error",
+	"condense_context_error",
+	"condense_context",
 	"reasoning",
 	"tool",
 	"command",
@@ -49,6 +51,10 @@ function recentActivity(task: Task, skipTs?: number): Activity {
 	for (let i = task.clineMessages.length - 1; i >= start && rows.length < 20 && remaining > 0; i--) {
 		const message = task.clineMessages[i]
 		const kind = message.type === "ask" ? message.ask : message.say
+		if (kind === "condense_context") {
+			rows.push({ ts: message.ts, kind, text: String(message.contextCondense?.newContextTokens ?? 0) })
+			continue
+		}
 		if (!kind || !visibleKinds.has(kind) || !message.text || message.ts === skipTs) continue
 		if (message.partial && message.type === "ask") continue
 		const limit = Math.min(remaining, 6000)
@@ -73,6 +79,7 @@ export function describeWorkers(
 	live: ReadonlyMap<string, Task> = new Map(),
 	pending: ReadonlySet<Task> = new Set(),
 	recent: ReadonlyMap<string, Activity> = new Map(),
+	contexts: ReadonlyMap<string, Task["workerContext"]> = new Map(),
 ): WorkerOverview {
 	return {
 		rootTaskId: run.rootTaskId,
@@ -96,6 +103,14 @@ export function describeWorkers(
 				status: node.status !== "running" ? node.status : !task ? "starting" : ask ? "waiting" : "running",
 				taskId: task?.taskId,
 				instanceId: task?.instanceId,
+				context: task?.workerContext ?? contexts.get(node.nodeId),
+				waitingFor:
+					node.status === "planned"
+						? node.dependsOn.flatMap((id) => {
+								const prior = nodes.find((other) => other.nodeId === id)
+								return prior && prior.status !== "integrated" ? [prior.title] : []
+							})
+						: undefined,
 				activity: task ? recentActivity(task, ask?.ts) : (recent.get(node.nodeId) ?? []),
 				result: node.error?.message ?? node.outputContract?.summary,
 				request: ask && {
@@ -117,6 +132,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 	private readonly pending = new Set<Task>()
 	private snapshot?: OrchestrationSnapshot
 	private readonly recent = new Map<string, Activity>()
+	private readonly contexts = new Map<string, Task["workerContext"]>()
 	private refreshTimer?: ReturnType<typeof setTimeout>
 	private readonly workspaces: GitWorkerWorkspaceRegistry
 	private warned = false
@@ -139,7 +155,10 @@ export class AgentRuntime implements OrchestrationExecutor {
 
 	observe(snapshot: OrchestrationSnapshot) {
 		if (snapshot.run.rootTaskId !== this.host.getCurrentTask()?.taskId) return
-		if (snapshot.run.runId !== this.snapshot?.run.runId) this.recent.clear()
+		if (snapshot.run.runId !== this.snapshot?.run.runId) {
+			this.recent.clear()
+			this.contexts.clear()
+		}
 		this.snapshot = snapshot
 		this.refresh()
 	}
@@ -152,14 +171,13 @@ export class AgentRuntime implements OrchestrationExecutor {
 		for (const [task, slot] of this.slots) {
 			if (slot.root === root && slot.runId === run.runId) live.set(slot.nodeId, task)
 		}
-		return describeWorkers(snapshot, live, this.pending, this.recent)
+		return describeWorkers(snapshot, live, this.pending, this.recent, this.contexts)
 	}
 
 	respond(message: WebviewMessage) {
 		const response = message.askResponse
-		if (!message.taskId || !message.instanceId || typeof message.messageTs !== "number") return false
-		for (const task of this.pending) {
-			const slot = this.slots.get(task)
+		if (!message.taskId || !message.instanceId) return false
+		for (const [task, slot] of this.slots) {
 			if (
 				!slot ||
 				slot.root !== this.host.getCurrentTask() ||
@@ -170,6 +188,13 @@ export class AgentRuntime implements OrchestrationExecutor {
 				task.instanceId !== message.instanceId
 			)
 				continue
+			if (message.workerAction) {
+				if (message.askResponse || message.pauseWorkerAutoApproval || task.abort) return false
+				if (!task.queueWorkerAction(message.workerAction, message.text)) return false
+				this.refresh()
+				return true
+			}
+			if (!this.pending.has(task) || typeof message.messageTs !== "number") return false
 			if (message.pauseWorkerAutoApproval) {
 				if (task.lastMessageTs !== message.messageTs || task.clineMessages.at(-1)?.ask !== "followup")
 					return false
@@ -253,8 +278,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 					worktreeRoot: workspace.isolated ? workspace.path : undefined,
 				},
 				task: [
-					node.title,
-					node.objective,
+					"Assigned objective: " + node.objective,
 					"Acceptance criteria: " + node.inputContract.acceptanceCriteria.join("; "),
 					"Declared file scopes: " + JSON.stringify(node.inputContract.fileScopes),
 					"Constraints: " + JSON.stringify(node.inputContract.constraints),
@@ -359,7 +383,10 @@ export class AgentRuntime implements OrchestrationExecutor {
 			task.off(Events.TaskCompleted, complete)
 			task.off(Events.TaskAborted, aborted)
 			task.off(Events.TaskAskResponded, answered)
-			if (this.snapshot?.run.runId === run.runId) this.recent.set(node.nodeId, recentActivity(task))
+			if (this.snapshot?.run.runId === run.runId) {
+				this.recent.set(node.nodeId, recentActivity(task))
+				this.contexts.set(node.nodeId, task.workerContext)
+			}
 			this.slots.delete(task)
 			this.pending.delete(task)
 			this.refresh()
