@@ -283,17 +283,18 @@ export class AgentRuntime implements OrchestrationExecutor {
 					fileScopes: node.inputContract.fileScopes,
 					cwd: workspace.path,
 					persistTranscript: !!settings.persistTranscripts,
+					allowSupplementalReads: true,
 					usage,
 					route: node.route,
 				}).result
 			} catch (error) {
-				fail(
-					String(error).includes("result_contract_missing")
+				const message = error instanceof Error ? error.message : String(error)
+				const code = message.startsWith("scope_violation:")
+					? "scope_violation"
+					: message.includes("result_contract_missing")
 						? "result_contract_unavailable"
-						: "result_contract_invalid",
-					error,
-					usage,
-				)
+						: "result_contract_invalid"
+				fail(code, error, usage)
 				return
 			}
 			try {
