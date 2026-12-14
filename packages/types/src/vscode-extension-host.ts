@@ -247,6 +247,14 @@ export interface WorkerOverview {
 		status: string
 		taskId?: string
 		instanceId?: string
+		context?: {
+			tokens: number
+			window: number
+			maxOutput?: number
+			condense?: "queued" | "running"
+			queued: number
+		}
+		waitingFor?: string[]
 		activity: Array<string | { ts: number; kind: string; text: string; partial?: boolean }>
 		result?: string
 		request?: Pick<ClineMessage, "ts" | "ask" | "text" | "isProtected"> & { executionId?: string }
@@ -637,6 +645,7 @@ export interface WebviewMessage {
 	requestId?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
+	workerAction?: "note" | "condense"
 	pauseWorkerAutoApproval?: boolean
 	executionId?: string // STOP-004: Terminal operation execution identity
 	messageTs?: number
