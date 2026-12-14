@@ -37,7 +37,9 @@ Each role can use its own provider profile and model, set in Settings → Roles 
 
 ## Parallel workers
 
-The orchestrator plans once and starts independent tasks up to the **Max parallel workers** setting. Each worker uses its assigned role, profile and model. The chat shows one worker at a time. When several workers need input, their requests take turns in the chat. Other workers keep running. Stopping the displayed worker cancels that node. Closing the root task cancels the run.
+The orchestrator uses its normal chat loop to answer directly, ask a question or delegate ready work. A single `new_task` call can include a `parallel` array of additional independent assignments. The runtime limits concurrency using **Max parallel workers**. Each assignment starts with its own brief, conversation, role, profile and model. The orchestrator receives compact reports after the group settles and decides what to do next. There is no mandatory sequence of roles.
+
+The parent chat stays visible. Expand a worker card to inspect its activity, answer a question, approve or reject a tool, send guidance, condense its context or stop it. Messages in the main input during delegation are queued for the parent. Previous batches are grouped below the current cards. Closing the root task cancels active workers.
 
 Dependencies must finish integration before their successors start. Writers with overlapping declared paths wait for one another. A missing write scope falls back to the included paths, then to the whole workspace. Scope scheduling does not sandbox file operations or shell commands. Parallel execution works without Git.
 
