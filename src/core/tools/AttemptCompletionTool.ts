@@ -2,6 +2,7 @@ import * as vscode from "vscode"
 
 import { AiCodeOrchestratorEventName, type HistoryItem } from "@ai-code-orchestrator/types"
 
+import { parseWorkerReport, WORKER_REPORT_FORMAT } from "../orchestration/resultContract"
 import { Task } from "../task/Task"
 import { TaskCompletionStatus } from "../task/TaskCompletionStatus"
 import { formatResponse } from "../prompts/responses"
@@ -36,8 +37,16 @@ interface DelegationProvider {
 export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 	readonly name = "attempt_completion" as const
 
+	// One repair turn per worker instance, independent of concurrent workers
+	// and of the scheduler's retries (which create new Task instances).
+	private readonly requestedRepair = new WeakSet<Task>()
+
 	async execute(params: AttemptCompletionParams, task: Task, callbacks: AttemptCompletionCallbacks): Promise<void> {
-		const { result } = params
+		// Some OpenAI-compatible providers send the report as an object instead of a JSON string.
+		const result =
+			task.workerPermissions && typeof params.result === "object" && params.result !== null
+				? JSON.stringify(params.result)
+				: params.result
 		const { handleError, pushToolResult, askFinishSubTaskApproval } = callbacks
 
 		console.log(
@@ -78,6 +87,26 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 				task.recordToolError("attempt_completion")
 				pushToolResult(await task.sayAndCreateMissingParamError("attempt_completion", "result"))
 				return
+			}
+
+			// Give the same worker a chance to correct its report before the
+			// completion event disposes the task and releases its workspace.
+			// The runtime still validates the final report and enforces file scopes.
+			if (task.workerPermissions && !this.requestedRepair.has(task)) {
+				try {
+					parseWorkerReport(result)
+				} catch (error) {
+					this.requestedRepair.add(task)
+					const reason = error instanceof Error ? error.message : "Invalid worker report"
+					pushToolResult(
+						formatResponse.toolError(
+							reason +
+								"\nCall attempt_completion again now. Reformat your previous result only. Preserve the findings and actual status. Do not repeat the work or run other tools.\n" +
+								WORKER_REPORT_FORMAT,
+						),
+					)
+					return
+				}
 			}
 
 			task.consecutiveMistakeCount = 0
@@ -269,6 +298,8 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 	}
 
 	override async handlePartial(task: Task, block: ToolUse<"attempt_completion">): Promise<void> {
+		// Workers publish only the final report, never a partial JSON preview.
+		if (task.workerPermissions) return
 		const result: string | undefined = block.params.result
 		const command: string | undefined = block.params.command
 
