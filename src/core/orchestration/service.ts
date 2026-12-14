@@ -72,6 +72,24 @@ const terminalNode = new Set<NodeStatus>(["integrated", "failed", "canceled"])
 const workerKey = (runId: string, nodeId: string) => JSON.stringify([runId, nodeId])
 
 export class OrchestrationService implements OrchestratorService {
+	// The parent stays in its ordinary tool loop. Resolve once the entire batch has
+	// settled (including any pending integration approval), never on a single child event.
+	private readonly joins = new Map<string, (snapshot: OrchestrationSnapshot) => void>()
+
+	async joinBatch(id: string, rootTaskId: string): Promise<OrchestrationSnapshot> {
+		const snapshot = await this.require(id, rootTaskId, true)
+		if (!snapshot.run.toolCallId) throw new Error("Not a worker batch")
+		if (terminalRun.has(snapshot.run.status)) return snapshot
+		if (this.joins.has(id)) throw new Error("Worker batch already has a waiting parent")
+		return new Promise((resolve) => this.joins.set(id, resolve))
+	}
+
+	private settleBatch(s: OrchestrationSnapshot) {
+		if (!s.run.toolCallId || !terminalRun.has(s.run.status)) return
+		this.joins.get(s.run.runId)?.(s)
+		this.joins.delete(s.run.runId)
+	}
+
 	private snapshots = new Map<string, OrchestrationSnapshot>()
 	private logAggregators = new Map<string, LogAggregator>()
 	private handles = new Map<string, ExecutionHandle>()
@@ -120,6 +138,7 @@ export class OrchestrationService implements OrchestratorService {
 		const now = input.now ?? Date.now()
 		const run: OrchestrationRun = {
 			schemaVersion: 1,
+			toolCallId: input.toolCallId,
 			runId: input.runId,
 			rootTaskId: input.rootTaskId,
 			status: "planning",
@@ -307,6 +326,17 @@ export class OrchestrationService implements OrchestratorService {
 			s.run.status = "running"
 		}
 		this.blockFailedDependencies(s)
+		// If every selected worker failed to start, no completion will wake the remaining queue.
+		if (
+			s.run.toolCallId &&
+			!s.run.activeNodeIds.length &&
+			selected.length &&
+			selected.every((n) => n.status === "failed") &&
+			ready.some((n) => n.status === "planned")
+		) {
+			await this.dispatchReady(id)
+			return
+		}
 		// If another sibling finishes after a cancellation, full synthesis is
 		// impossible. Close the run once all independent work has drained.
 		if (
@@ -314,7 +344,11 @@ export class OrchestrationService implements OrchestratorService {
 			s.nodes.some((n) => n.status === "canceled") &&
 			s.nodes.every((n) => terminalNode.has(n.status) || n.status === "blocked")
 		) {
-			await this.cancel(id, s.run.rootTaskId)
+			if (s.run.toolCallId) {
+				s.run.status = "canceled"
+				await this.saveEvent(s, "nodeReport", { status: "canceled" }, "batch:" + id + ":drained")
+				await this.persist(s)
+			} else await this.cancel(id, s.run.rootTaskId)
 			return
 		}
 		// A failed node can leave an otherwise live DAG with no worker to prompt the parent.
@@ -326,6 +360,8 @@ export class OrchestrationService implements OrchestratorService {
 			!s.pendingApproval &&
 			s.nodes.every((node) => terminalNode.has(node.status) || node.status === "blocked")
 		) {
+			// A native tool returns the failure to its caller, which decides whether to retry.
+			if (s.run.toolCallId) s.run.status = "failed"
 			await this.saveEvent(
 				s,
 				"orchestrationError",
@@ -360,12 +396,24 @@ export class OrchestrationService implements OrchestratorService {
 		if (s.events.some((x) => x.idempotencyKey === e.idempotencyKey)) return
 		if (terminalRun.has(s.run.status) || n.status !== "running") return
 		const completion = e.status === "integrated" || e.status === "ready_to_integrate"
-		const requiresReview = !!this.adapters.review && s.run.settingsSnapshot.reviewPolicy !== "off"
+		// Reviewer findings are the answer to the coordinator, not orders to run the reviewer again.
+		const requiresReview =
+			!!this.adapters.review &&
+			s.run.settingsSnapshot.reviewPolicy !== "off" &&
+			!(s.run.toolCallId && n.mode === "reviewer")
 		const requiresIntegration = !!this.adapters.integration || s.run.settingsSnapshot.requireIntegrationApproval
 		let reportedStatus = e.status
 		let error = e.error
 		if (completion) {
-			if (e.result && e.result.status !== "completed") {
+			if (
+				s.run.toolCallId &&
+				e.result?.status === "partial" &&
+				!e.result.filesChanged.length &&
+				!e.artifacts?.length
+			) {
+				// A diagnostic with open questions is useful evidence. Never integrate unfinished patches.
+				reportedStatus = "integrated"
+			} else if (e.result && e.result.status !== "completed") {
 				reportedStatus = "failed"
 				error = { code: `worker_${e.result.status}`, message: e.result.summary, recoverable: true }
 			} else if (requiresReview && !e.result) {
@@ -792,13 +840,15 @@ export class OrchestrationService implements OrchestratorService {
 				`finding:${s.run.runId}:${n.nodeId}:${finding.id}`,
 			)
 		if (reviewBlocks({ policy: s.run.settingsSnapshot.reviewPolicy, findings: result.findings })) {
-			if (n.attempt >= n.maxAttempts)
+			if (s.run.toolCallId || n.attempt >= n.maxAttempts)
 				return this.failNode(
 					s,
 					n,
 					{
-						code: "review_rework_exhausted",
-						message: "Review findings exceed the bounded rework limit",
+						code: s.run.toolCallId ? "review_blocked" : "review_rework_exhausted",
+						message: s.run.toolCallId
+							? "Review findings require a coordinator decision"
+							: "Review findings exceed the bounded rework limit",
 						recoverable: false,
 					},
 					false,
@@ -960,12 +1010,17 @@ export class OrchestrationService implements OrchestratorService {
 		}
 		s.events.push(event)
 		await this.persistence.save(s, event)
-		await this.publish?.(event)
+		try {
+			await this.publish?.(event)
+		} finally {
+			this.settleBatch(s)
+		}
 	}
 	private async persist(s: OrchestrationSnapshot) {
 		s.run.updatedAt = Date.now()
 		s.capturedAt = Date.now()
 		await this.persistence.save(s)
+		this.settleBatch(s)
 	}
 	private async require(id: string, expectedRootTaskId?: string, enforceOwnership = false) {
 		let s = this.snapshots.get(id)
