@@ -160,6 +160,91 @@ function setup(instant = false) {
 }
 
 describe("Independent orchestration workers", () => {
+	it("joins independent workers once and returns partial evidence to the parent without auto-finishing it", async () => {
+		const { provider, root, workers } = setup()
+		Object.assign(root, { orchestrationRoot: true })
+		Object.assign(provider, { cancelRunOnAbort: new WeakMap() })
+		const service = await provider.getOrchestrationService()
+		const done = vi.fn()
+		const batch = provider
+			.delegateWorkerBatch(
+				root as unknown as Task,
+				[
+					{ mode: "code", message: "First", write: ["api"] },
+					{ mode: "code", message: "Second", write: ["ui"] },
+				],
+				"pair",
+			)
+			.then(done)
+		await vi.waitFor(() => expect(workers).toHaveLength(2))
+		const runId = provider.getWorkerOverview()!.runId
+		const finish = async (nodeId: string, status: "partial" | "completed") =>
+			service.handleChildEvent({
+				runId,
+				nodeId,
+				status: "integrated",
+				attempt: 1,
+				idempotencyKey: "done:" + nodeId,
+				result: {
+					contractVersion: 1,
+					status,
+					summary: "Report " + nodeId,
+					filesRead: ["private.ts"],
+					filesChanged: [],
+					artifactRefs: [],
+					tests: [],
+					assumptions: [],
+					risks: [],
+					openQuestions: status === "partial" ? ["Which environment?"] : [],
+					nextActions: [],
+				},
+			})
+		await finish("n2", "partial")
+		expect(done).not.toHaveBeenCalled()
+		await finish("n1", "completed")
+		await batch
+		expect(done).toHaveBeenCalledOnce()
+		expect(done.mock.calls[0][0]).toContain("Which environment?")
+		expect(done.mock.calls[0][0]).not.toContain("private.ts")
+		expect(root.finishOrchestration).not.toHaveBeenCalled()
+		expect(provider.getCurrentTask()).toBe(root)
+		expect(await provider.recoverDelegation(root as unknown as Task, "pair")).toBe(done.mock.calls[0][0])
+		expect(await provider.recoverDelegation(root as unknown as Task, "stale")).toBeUndefined()
+		expect(workers).toHaveLength(2)
+		const review = provider.delegateWorkerBatch(
+			root as unknown as Task,
+			[{ mode: "reviewer", message: "Check only the API" }],
+			"review",
+		)
+		await vi.waitFor(() => expect(workers).toHaveLength(3))
+		expect(workers[2].options.task).not.toContain("Which environment?")
+		expect(provider.getWorkerOverview()?.nodes.filter((n) => n.previous)).toHaveLength(2)
+		const nextId = provider.getWorkerOverview()!.runId
+		await service.cancelNode(nextId, "n1", "root")
+		expect(await review).toContain("canceled")
+	})
+
+	it("returns failed startup to the caller without leaving serialized siblings waiting forever", async () => {
+		const { provider, root, workers } = setup()
+		Object.assign(root, { orchestrationRoot: true })
+		Object.assign(provider, {
+			cancelRunOnAbort: new WeakMap(),
+			resolveOrchestrationRoute: vi.fn(async () => {
+				throw new Error("Missing role")
+			}),
+		})
+		const report = await provider.delegateWorkerBatch(
+			root as unknown as Task,
+			[
+				{ mode: "debug", message: "A" },
+				{ mode: "code", message: "B" },
+			],
+			"failed",
+		)
+		expect(report.match(/Missing role/g)).toHaveLength(2)
+		expect(workers).toHaveLength(0)
+		expect(root.finishOrchestration).not.toHaveBeenCalled()
+	})
 	it("starts sibling loops without touching the root, enforces capacity and keeps chat on the root", async () => {
 		const { provider, root, workers } = setup()
 		const service = await provider.getOrchestrationService()
