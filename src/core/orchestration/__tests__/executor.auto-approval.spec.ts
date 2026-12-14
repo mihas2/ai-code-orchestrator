@@ -125,6 +125,7 @@ function setup(instant = false) {
 		taskId: "root",
 		isPaused: false,
 		say: vi.fn(),
+		finishOrchestration: vi.fn(),
 		getTokenUsage: vi.fn(),
 	})
 	let nextId = 0
@@ -199,7 +200,7 @@ describe("Independent orchestration workers", () => {
 		expect(workers[2].abortTask).toHaveBeenCalledOnce()
 		expect(provider.getChatTask()).toBe(root)
 		expect(provider.getWorkerOverview()?.nodes.map((n) => n.status)).toEqual(["canceled", "canceled", "canceled"])
-		expect(root.say).toHaveBeenCalledWith("text", expect.stringContaining("Worker c"))
+		expect(root.finishOrchestration).toHaveBeenCalledWith("text", expect.stringContaining("Worker c"))
 	})
 
 	it("keeps queued work stopped and closes a partial run when its last sibling finishes", async () => {
@@ -233,7 +234,7 @@ describe("Independent orchestration workers", () => {
 			},
 		})
 		expect(provider.getWorkerOverview()?.status).toBe("canceled")
-		expect(root.say).toHaveBeenCalledWith("text", expect.stringContaining("✓ code · Worker b"))
+		expect(root.finishOrchestration).toHaveBeenCalledWith("text", expect.stringContaining("✓ code · Worker b"))
 	})
 
 	it("handles an immediate completion during dispatch and ignores stale attempts", async () => {
@@ -339,7 +340,12 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 	vi.mocked(Task).mockImplementation((options) => new RealTask(options))
 	const storage = await fs.mkdtemp(path.join(os.tmpdir(), "agent-real-"))
 	const host = createMockProvider({ alwaysAllowReadOnly: false })
-	const root = Object.assign(new EventEmitter(), { taskId: "root", say: vi.fn(), getTokenUsage: vi.fn() })
+	const root = Object.assign(new EventEmitter(), {
+		taskId: "root",
+		say: vi.fn(),
+		finishOrchestration: vi.fn(),
+		getTokenUsage: vi.fn(),
+	})
 	Object.assign(host.context, { globalStorageUri: { fsPath: storage } })
 	Object.assign(host, {
 		clineStack: [root],
@@ -419,7 +425,10 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 		await vi.waitFor(() => expect(answers[1]).toBe(second.taskId! + "noButtonClicked"), { timeout: 3000 })
 		await vi.waitFor(() => expect(host.getChatTask()).toBe(root))
 		await vi.waitFor(async () => expect((await svc.getSnapshot("run")).run.status).toBe("completed"))
-		expect(root.say).toHaveBeenCalledWith("completion_result", expect.stringContaining(first.taskId!))
+		expect(root.finishOrchestration).toHaveBeenCalledWith(
+			"completion_result",
+			expect.stringContaining(first.taskId!),
+		)
 	} finally {
 		await svc.cancel("run", "root")
 		loop.mockRestore()
