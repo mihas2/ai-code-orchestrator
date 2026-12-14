@@ -2377,6 +2377,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		if (!continuation) await this.say("text", this.metadata.task ?? goal, images ?? undefined)
 		else if (continuation.text || images?.length) await this.say("user_feedback", continuation.text, images)
 		this.isInitialized = true
+		return this.streamOrchestrationPlan(prompt, images)
+	}
+
+	/** Each attempt records usage separately without replaying the user's turn. */
+	public async streamOrchestrationPlan(prompt: string, images?: string[]): Promise<string> {
+		if (this.abort || this.isStreaming) throw new Error("Planner unavailable")
 		const api = this.api
 		const { id: modelId, info } = api.getModel()
 		const provider = this.apiConfiguration.apiProvider
