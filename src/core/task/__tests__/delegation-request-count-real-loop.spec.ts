@@ -432,6 +432,82 @@ describe("Child delegation - real API request count through the real Task loop (
 describe("Orchestrator parent conversation", () => {
 	afterEach(() => vi.restoreAllMocks())
 
+	it("waits for one diagnosis, delegates a parallel pair and lets the parent finish in its own words", async () => {
+		const {
+			child: root,
+			mockProvider: provider,
+			attemptApiRequestSpy,
+		} = createChildTaskWithControlledApi(
+			[
+				[toolCallChunk("diagnose", "new_task", { mode: "debug", message: "Find cause" })],
+				[
+					toolCallChunk("work", "new_task", {
+						mode: "code",
+						message: "Fix API",
+						write: ["api"],
+						parallel: [{ mode: "code", message: "Fix client", write: ["ui"] }],
+					}),
+				],
+				[toolCallChunk("finish", "attempt_completion", { result: "Verified by parent" })],
+			],
+			false,
+			true,
+		)
+		let report!: (value: string) => void
+		provider.delegateWorkerBatch = vi
+			.fn()
+			.mockImplementationOnce(
+				() =>
+					new Promise<string>((resolve) => {
+						report = resolve
+					}),
+			)
+			.mockResolvedValue("Two fixes delivered")
+		provider.delegateParentAndOpenChild = vi.fn()
+		const loop = (root as any).initiateTaskLoop([{ type: "text", text: "Investigate" }])
+		await vi.waitFor(() => expect(provider.delegateWorkerBatch).toHaveBeenCalledOnce())
+		expect(attemptApiRequestSpy).toHaveBeenCalledTimes(1)
+		expect(provider.delegateWorkerBatch).toHaveBeenCalledWith(
+			root,
+			[{ mode: "debug", message: "Find cause" }],
+			"diagnose",
+		)
+		root.messageQueueService.addMessage("Keep existing clients working")
+		report("Cause found")
+		await loop
+		expect(provider.delegateWorkerBatch).toHaveBeenLastCalledWith(
+			root,
+			[
+				{ mode: "code", message: "Fix API", write: ["api"] },
+				{ mode: "code", message: "Fix client", write: ["ui"] },
+			],
+			"work",
+		)
+		expect(provider.delegateParentAndOpenChild).not.toHaveBeenCalled()
+		expect(JSON.stringify(root.apiConversationHistory).match(/Keep existing clients working/g)).toHaveLength(1)
+		expect(root.messageQueueService.isEmpty()).toBe(true)
+		expect(JSON.stringify(root.apiConversationHistory)).toContain("Cause found")
+		expect(JSON.stringify(root.apiConversationHistory)).toContain("Two fixes delivered")
+		expect(root.clineMessages.at(-1)?.text).toBe("Verified by parent")
+		expect(attemptApiRequestSpy).toHaveBeenCalledTimes(3)
+	})
+
+	it("allows direct completion without a mandatory workflow", async () => {
+		const {
+			child: root,
+			mockProvider: provider,
+			attemptApiRequestSpy,
+		} = createChildTaskWithControlledApi(
+			[[toolCallChunk("answer", "attempt_completion", { result: "Simple answer" })]],
+			false,
+			true,
+		)
+		provider.delegateWorkerBatch = vi.fn()
+		await (root as any).initiateTaskLoop([{ type: "text", text: "Simple question" }])
+		expect(provider.delegateWorkerBatch).not.toHaveBeenCalled()
+		expect(attemptApiRequestSpy).toHaveBeenCalledOnce()
+	})
+
 	function parent() {
 		const { child: root, mockProvider: provider } = createChildTaskWithControlledApi([], false, true)
 		vi.mocked(root.ask).mockImplementation(() => new Promise(() => {}))
@@ -780,21 +856,11 @@ describe("Orchestrator parent conversation", () => {
 			)
 			const loop = vi.spyOn(root as any, "initiateTaskLoop").mockResolvedValue(undefined)
 			await (root as any).resumeTaskFromHistory()
-			expect(loop).not.toHaveBeenCalled()
-			expect(service.start).toHaveBeenCalledWith(
-				expect.objectContaining({
-					rootTaskId: taskId,
-					goal: completed ? "continue" : "Review filter",
-					nodes: [
-						expect.objectContaining({ nodeId: "domain", dependsOn: [] }),
-						expect.objectContaining({ nodeId: "storage", dependsOn: [] }),
-					],
-				}),
-			)
-			expect(service.dispatch).toHaveBeenCalledTimes(1)
-			expect(JSON.stringify(api.mock.calls[0])).toContain("Review filter")
-			if (completed) expect(JSON.stringify(api.mock.calls[0])).toContain("Found")
-			expect(root.apiConversationHistory[0].content).toBe("Review filter")
+			expect(loop).toHaveBeenCalledOnce()
+			expect(service.start).not.toHaveBeenCalled()
+			expect(api).not.toHaveBeenCalled()
+			expect(JSON.stringify([root.apiConversationHistory, loop.mock.calls])).toContain("Review filter")
+			if (completed) expect(JSON.stringify(root.apiConversationHistory)).toContain("Found")
 			await saveApiMessages({ ...options, messages: [{ role: "user", content: "Existing conversation" }] })
 			await provider.restorePlannerHistory(taskId)
 			expect((await readApiMessages(options))[0].content).toBe("Existing conversation")
