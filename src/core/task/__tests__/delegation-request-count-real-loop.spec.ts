@@ -236,6 +236,41 @@ describe("Child delegation - real API request count through the real Task loop (
 		vi.restoreAllMocks()
 	})
 
+	it("delivers a late clarification once and condenses only between worker requests", async () => {
+		const result = JSON.stringify({
+			contractVersion: 1,
+			status: "completed",
+			summary: "Reviewed",
+			filesRead: [],
+			filesChanged: [],
+			artifactRefs: [],
+			tests: [],
+			assumptions: [],
+			risks: [],
+			openQuestions: [],
+			nextActions: [],
+			findings: [],
+		})
+		const { child, attemptApiRequestSpy } = createChildTaskWithControlledApi(
+			["a", "b"].map((id) => [toolCallChunk(id, "attempt_completion", { result })]),
+			true,
+		)
+		const condense = vi.spyOn(child, "condenseContext").mockResolvedValue()
+		const request = vi.mocked(child.attemptApiRequest).getMockImplementation()!
+		vi.mocked(child.attemptApiRequest).mockImplementationOnce((...args) => {
+			expect(child.queueWorkerAction("note", "Check inactive links")).toBe(true)
+			expect(child.queueWorkerAction("condense")).toBe(true)
+			expect(child.queueWorkerAction("condense")).toBe(false)
+			expect(condense).not.toHaveBeenCalled()
+			return request.call(child, ...args)
+		})
+		await (child as any).initiateTaskLoop([{ type: "text", text: "Review" }])
+		expect(attemptApiRequestSpy).toHaveBeenCalledTimes(2)
+		expect(condense).toHaveBeenCalledOnce()
+		expect(JSON.stringify(child.apiConversationHistory).match(/Check inactive links/g)).toHaveLength(1)
+		expect(child.workerContext).toMatchObject({ queued: 0, condense: undefined })
+	})
+
 	it.each([true, false])(
 		"allows one report correction in the same worker loop (corrected: %s)",
 		async (corrected) => {
