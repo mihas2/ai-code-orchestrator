@@ -31,6 +31,11 @@ export class GlobalStateOrchestrationPersistence implements OrchestrationPersist
 	async load(id: string) {
 		return this.read().snapshots[id]
 	}
+	batchesForRoot(rootTaskId: string) {
+		return Object.values(this.read().snapshots)
+			.filter((s) => s.run.rootTaskId === rootTaskId && s.run.toolCallId)
+			.sort((a, b) => a.run.createdAt - b.run.createdAt)
+	}
 	latestForRoot(rootTaskId: string) {
 		let latest: OrchestrationSnapshot | undefined
 		for (const snapshot of Object.values(this.read().snapshots)) {
