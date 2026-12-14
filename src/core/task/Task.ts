@@ -152,6 +152,7 @@ export function unparsedNativeToolCallFallback(name: string, id: string): ToolUs
 }
 
 export interface TaskOptions extends CreateTaskOptions {
+	orchestrationRoot?: boolean
 	onWorkerAsk?: () => void
 	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean; worktreeRoot?: string }>
 	provider: ClineProvider
@@ -485,6 +486,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	didToolFailInCurrentTurn = false
 	didCompleteReadingStream = false
 	private _started = false
+	private readonly orchestrationRoot: boolean
 	private completionStatus: TaskCompletionStatus = TaskCompletionStatus.RUNNING
 	// No streaming parser is required.
 	assistantMessageParser?: undefined
@@ -535,6 +537,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		rootTask,
 		parentTask,
 		onWorkerAsk,
+		orchestrationRoot = false,
 		workerPermissions,
 		taskNumber = -1,
 		onCreated,
@@ -601,6 +604,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.checkpointTimeout = checkpointTimeout
 
 		this.parentTask = parentTask
+		this.orchestrationRoot = orchestrationRoot && !this.parentTaskId && !parentTask && !workerPermissions
 		this.onWorkerAsk = onWorkerAsk
 		const inherited = parentTask?.workerPermissions
 		this.workerPermissions = workerPermissions
@@ -2355,11 +2359,23 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	/** One tool-free planner request. Keep the parent chat usable while workers run. */
-	public async requestOrchestrationPlan(goal: string, prompt: string): Promise<string> {
-		if (this._started || this.abort) throw new Error("Expected an unstarted planner")
+	public async requestOrchestrationPlan(
+		goal: string,
+		prompt: string,
+		continuation?: { text?: string; images?: string[] },
+	): Promise<string> {
+		if (this.abort || this.isStreaming || (this._started && !continuation)) throw new Error("Planner unavailable")
 		this._started = true
-		await this.addToApiConversationHistory({ role: "user", content: goal })
-		await this.say("text", this.metadata.task ?? goal)
+		const images = continuation ? continuation.images : this.metadata.images
+		const content = continuation && !continuation.text ? "[TASK RESUMPTION] Continue the unfinished work." : goal
+		await this.addToApiConversationHistory({
+			role: "user",
+			content: images?.length
+				? [{ type: "text", text: content }, ...formatResponse.imageBlocks(images)]
+				: content,
+		})
+		if (!continuation) await this.say("text", this.metadata.task ?? goal, images ?? undefined)
+		else if (continuation.text || images?.length) await this.say("user_feedback", continuation.text, images)
 		this.isInitialized = true
 		const api = this.api
 		const { id: modelId, info } = api.getModel()
@@ -2376,12 +2392,23 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		let cost: number | undefined
 		this.isStreaming = true
 		try {
-			const stream = api.createMessage(system, [{ role: "user", content: prompt }], {
-				taskId: this.taskId,
-				mode: await this.getTaskMode(),
-				suppressPreviousResponseId: true,
-				store: false,
-			})
+			const stream = api.createMessage(
+				system,
+				[
+					{
+						role: "user",
+						content: images?.length
+							? [{ type: "text", text: prompt }, ...formatResponse.imageBlocks(images)]
+							: prompt,
+					},
+				],
+				{
+					taskId: this.taskId,
+					mode: await this.getTaskMode(),
+					suppressPreviousResponseId: true,
+					store: false,
+				},
+			)
 			for await (const chunk of stream) {
 				if (this.abort) throw new Error("Planning canceled")
 				if (chunk.type === "error") throw new Error(chunk.message || chunk.error)
@@ -2438,21 +2465,26 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		await this.say(type, summary)
 		// Waiting for the user must never hold the scheduler lock.
 		void this.ask(type === "completion_result" ? "resume_completed_task" : "resume_task")
-			.then(async ({ response, text, images }) => {
-				if (this.abort) return
-				if (response === "messageResponse") await this.say("user_feedback", text, images)
-				await this.initiateTaskLoop([
-					{
-						type: "text",
-						text: text ? `<user_message>\n${text}\n</user_message>` : "[TASK RESUMPTION] Resuming task...",
-					},
-					...formatResponse.imageBlocks(images),
-				])
-			})
+			.then((reply) => this.continueOrchestration(reply))
 			.catch((error) => {
 				if (!this.abort && !(error instanceof AskIgnoredError))
 					console.error("Orchestration follow-up failed", error)
 			})
+	}
+
+	private async continueOrchestration({
+		response,
+		text,
+		images,
+	}: {
+		response: ClineAskResponse
+		text?: string
+		images?: string[]
+	}) {
+		if (this.abort || (response !== "yesButtonClicked" && response !== "messageResponse")) return
+		await this.providerRef
+			.deref()
+			?.runOrchestrationTurn(this, response === "messageResponse" ? { text, images } : {})
 	}
 
 	/** The runtime owns the worker loop and observes failures instead of logging and waiting for a timeout. */
@@ -2596,6 +2628,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			this.isInitialized = true
 
 			const { response, text, images } = await this.ask(askType) // Calls `postStateToWebview`.
+
+			// A restored coordinator must not enter the ordinary new_task delegation loop.
+			if (this.orchestrationRoot) return await this.continueOrchestration({ response, text, images })
 
 			let responseText: string | undefined
 			let responseImages: string[] | undefined
