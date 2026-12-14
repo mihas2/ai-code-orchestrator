@@ -40,7 +40,8 @@ export const resultContractSchema = z
 						recommendation: z.string().optional(),
 						acceptanceCriterionRef: z.string().optional(),
 					})
-					.strict(),
+					// Reviewer metadata must neither invalidate findings nor override runtime-owned fields.
+					.strip(),
 			)
 			.optional(),
 	})
@@ -245,6 +246,6 @@ export function extractResultContract(input: {
 
 export const WORKER_REPORT_FORMAT = `Set attempt_completion.result to a string containing ONE complete JSON object with this shape:
 {"contractVersion":1,"status":"completed","summary":"Describe the actual outcome","filesRead":[],"filesChanged":[],"artifactRefs":[],"tests":[],"assumptions":[],"risks":[],"openQuestions":[],"nextActions":[],"findings":[]}
-Use status "completed", "partial" or "failed" honestly. Include all arrays, using [] when empty. Use workspace-relative paths within the declared scopes. Leave artifactRefs empty. Each entry in tests must contain command (string) and passed (boolean), with optional exitCode (integer) and outputRef (string). Each reviewer finding belongs inside findings[], with id, severity (blocker|major|minor|note) and message as strings. Optional fields are title, file, evidence, recommendation, acceptanceCriterionRef (strings) and line (positive integer). Omit unavailable optional fields. Never include credentials, tokens, passwords or secret values.`
+Use status "completed", "partial" or "failed" honestly. Include all arrays, using [] when empty. Use workspace-relative paths within the declared scopes. Leave artifactRefs empty. Each entry in tests must contain command (string) and passed (boolean), with optional exitCode (integer) and outputRef (string). Each reviewer finding belongs inside findings[], with id, severity (blocker|major|minor|note) and message as strings. Optional fields are title, file, evidence, recommendation, acceptanceCriterionRef (strings) and line (positive integer). Use only these finding fields. Put supporting details in evidence or recommendation. Omit unavailable optional fields. Never include credentials, tokens, passwords or secret values.`
 
 export const RESULT_CONTRACT_INSTRUCTION = `Begin work immediately by calling the most relevant native inspection or execution tool. Every assistant turn must contain a native tool call. Use attempt_completion only after finishing the work. ${WORKER_REPORT_FORMAT}`
