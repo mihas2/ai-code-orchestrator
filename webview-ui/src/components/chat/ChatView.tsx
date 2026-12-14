@@ -314,6 +314,17 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 							break
 						}
 					}
+					// An approved tool can remain the last parent message for the entire worker batch.
+					// Treat messageUpdated and restored history as a resolved ask, not a new prompt.
+					if (lastMessage.ask === "tool" && lastMessage.isAnswered) {
+						setClineAsk(undefined)
+						setSendingDisabled(true)
+						setEnableButtons(false)
+						setPrimaryButtonText(undefined)
+						setSecondaryButtonText(undefined)
+						setRunCommandAndAllowButtonText(undefined)
+						return
+					}
 					// Reset user response flag when a new ask arrives to allow auto-approval
 					userRespondedRef.current = false
 					const isPartial = lastMessage.partial === true
