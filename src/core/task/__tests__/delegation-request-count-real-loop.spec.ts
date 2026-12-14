@@ -533,6 +533,68 @@ describe("Orchestrator parent conversation", () => {
 		}
 	})
 
+	it("resumes only failed workers from storage without planning again or losing integrated siblings", async () => {
+		const { root, provider } = parent()
+		const api = plan(root)
+		const data = new Map<string, unknown>()
+		provider.context.globalState.get = (key: string) => data.get(key)
+		provider.context.globalState.update = async (key: string, value: unknown) => {
+			data.set(key, structuredClone(value))
+		}
+		provider.contextProxy.getValue = () => ({
+			orchestratorModeSlug: "orchestrator",
+			maxParallelWorkers: 2,
+			maxReworkAttempts: 1,
+			requireIntegrationApproval: false,
+		})
+		const persistence = new GlobalStateOrchestrationPersistence(provider.context.globalState)
+		const events: string[] = []
+		const createService = () =>
+			new OrchestrationService(
+				persistence,
+				{
+					maxParallel: 2,
+					writeScopes: () => [],
+					start: async ({ node }) => ({ taskId: node.nodeId, cancel: async () => {} }),
+				},
+				async (event) => {
+					if (event.type === "orchestrationError") events.push(event.runId)
+				},
+			)
+		let service = createService()
+		provider.getOrchestrationService = async () => service
+		await provider.runOrchestrationTurn(root)
+		const runId = "run:" + root.taskId
+		try {
+			const failure = {
+				runId,
+				nodeId: "domain",
+				status: "failed" as const,
+				error: { code: "result_contract_invalid", message: "Invalid report", recoverable: true },
+			}
+			await service.handleChildEvent({ ...failure, idempotencyKey: "failed-once" })
+			expect(events).toEqual([])
+			await service.handleChildEvent({ runId, nodeId: "storage", status: "integrated", idempotencyKey: "ok" })
+			expect(events).toEqual([runId])
+			service = createService()
+			await provider.runOrchestrationTurn(root, {})
+			await provider.runOrchestrationTurn(root, {})
+			expect(api).toHaveBeenCalledTimes(1)
+			const snapshot = await service.getSnapshot(runId)
+			expect(snapshot.run.activeNodeIds).toEqual(["domain"])
+			expect(snapshot.nodes.map((n) => [n.status, n.attempt])).toEqual([
+				["running", 2],
+				["integrated", 1],
+			])
+			await service.handleChildEvent({ ...failure, idempotencyKey: "failed-twice" })
+			await provider.runOrchestrationTurn(root, {})
+			expect(snapshot.run.activeNodeIds).toEqual([])
+			expect(api).toHaveBeenCalledTimes(1)
+		} finally {
+			await service.cancel(runId, root.taskId)
+		}
+	})
+
 	it("starts a separate worker run on a live reply, without opening a delegated child", async () => {
 		const { root, provider, service } = parent()
 		const api = plan(root)
