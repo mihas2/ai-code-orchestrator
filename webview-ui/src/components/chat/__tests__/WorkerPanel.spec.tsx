@@ -1,9 +1,11 @@
 import React from "react"
+import { TooltipProvider } from "@radix-ui/react-tooltip"
 import { fireEvent, render, screen } from "@testing-library/react"
 import type { WorkerOverview } from "@ai-code-orchestrator/types"
 import WorkerPanel from "../WorkerPanel"
 import { vscode } from "@src/utils/vscode"
 
+vi.mock("@src/context/ExtensionStateContext", () => ({ useExtensionState: () => ({ reasoningBlockCollapsed: true }) }))
 vi.mock("@src/utils/vscode", () => ({ vscode: { postMessage: vi.fn() } }))
 vi.mock("@src/i18n/TranslationContext", () => ({ useAppTranslation: () => ({ t: (key: string) => key }) }))
 
@@ -42,9 +44,8 @@ describe("WorkerPanel", () => {
 	it("expands siblings independently without navigation, and scopes decisions to the visible request", () => {
 		render(<WorkerPanel overview={overview} />)
 		expect(screen.queryByText("Checking routes")).toBeNull()
-		expect(screen.queryByText("ls internal")).toBeNull()
+		expect(screen.getByText("ls internal")).toBeVisible()
 		fireEvent.click(screen.getByText("Review API"))
-		fireEvent.click(screen.getByText("Review DB"))
 		expect(screen.getByText("Checking routes")).toBeVisible()
 		expect(screen.getByText("ls internal")).toBeVisible()
 		fireEvent.click(screen.getByText("Review API"))
@@ -71,7 +72,7 @@ describe("WorkerPanel", () => {
 			orchestrationNodeId: "b",
 		})
 		fireEvent.click(screen.getByText(/chat:workers.title/))
-		expect(screen.queryByText("Review DB")).toBeNull()
+		expect(screen.getByText("Review DB")).not.toBeVisible()
 		fireEvent.click(screen.getByText("chat:workers.stopAll"))
 		expect(vscode.postMessage).toHaveBeenLastCalledWith({
 			type: "orchestrationCancel",
@@ -95,5 +96,121 @@ describe("WorkerPanel", () => {
 		expect(screen.queryByText("chat:approve.title")).toBeNull()
 		expect(screen.queryByText("chat:workers.stopAll")).toBeNull()
 		expect(screen.queryAllByTitle("chat:workers.stop")).toHaveLength(0)
+	})
+})
+
+const question = {
+	...overview.nodes[1],
+	request: {
+		ask: "followup" as const,
+		ts: 51,
+		text: JSON.stringify({
+			question: "Choose **database**",
+			suggest: [{ answer: "Postgres" }, { answer: "MySQL" }],
+		}),
+	},
+}
+function showQuestion() {
+	return render(
+		<TooltipProvider>
+			<WorkerPanel overview={{ ...overview, nodes: [question] }} />
+		</TooltipProvider>,
+	)
+}
+
+describe("worker conversation", () => {
+	beforeEach(() => vi.clearAllMocks())
+
+	it("renders Markdown and sends a suggestion only once to the asking worker", () => {
+		showQuestion()
+		expect(screen.getByText("database").tagName).toBe("STRONG")
+		const option = screen.getByRole("button", { name: "Postgres" })
+		fireEvent.click(option)
+		fireEvent.click(option)
+		expect(vscode.postMessage).toHaveBeenCalledTimes(1)
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "orchestrationWorkerResponse",
+				taskId: "child",
+				instanceId: "instance",
+				orchestrationNodeId: "b",
+				messageTs: 51,
+				askResponse: "messageResponse",
+				text: "Postgres",
+			}),
+		)
+	})
+
+	it("allows editing a suggestion, keeping a draft on collapse, and replying with Enter", () => {
+		showQuestion()
+		fireEvent.click(screen.getByRole("button", { name: "MySQL" }), { shiftKey: true })
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ pauseWorkerAutoApproval: true, messageTs: 51 }),
+		)
+		const input = screen.getByRole("textbox")
+		expect(input).toHaveValue("MySQL")
+		fireEvent.change(input, { target: { value: "MySQL 8" } })
+		fireEvent.click(screen.getByText("Review DB"))
+		fireEvent.click(screen.getByText("Review DB"))
+		expect(screen.getByRole("textbox")).toHaveValue("MySQL 8")
+		fireEvent.keyDown(input, { key: "Enter", shiftKey: true })
+		expect(vscode.postMessage).toHaveBeenCalledTimes(1)
+		fireEvent.keyDown(input, { key: "Enter" })
+		expect(vscode.postMessage).toHaveBeenLastCalledWith(
+			expect.objectContaining({ askResponse: "messageResponse", text: "MySQL 8" }),
+		)
+	})
+
+	it("shows batch paths and warnings and rejects only the current tool request", () => {
+		const request = {
+			ts: 52,
+			ask: "tool" as const,
+			text: JSON.stringify({
+				tool: "readFile",
+				batchFiles: [{ path: "src/a.ts" }, { path: "../external.ts", isOutsideWorkspace: true }],
+			}),
+		}
+		render(<WorkerPanel overview={{ ...overview, nodes: [{ ...question, request }] }} />)
+		expect(screen.getByText("src/a.ts")).toBeVisible()
+		expect(screen.getByText("../external.ts")).toBeVisible()
+		expect(screen.getByText("chat:workers.outside")).toBeVisible()
+		fireEvent.click(screen.getByText("chat:reject.title"))
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ askResponse: "noButtonClicked", messageTs: 52, orchestrationNodeId: "b" }),
+		)
+	})
+
+	it("shows the proposed edit with a protected-file warning before approval", () => {
+		const request = {
+			ts: 53,
+			ask: "tool" as const,
+			isProtected: true,
+			text: JSON.stringify({
+				tool: "appliedDiff",
+				path: "config.ts",
+				diff: "@@ -1 +1 @@\n-oldValue\n+newValue",
+			}),
+		}
+		render(<WorkerPanel overview={{ ...overview, nodes: [{ ...question, request }] }} />)
+		expect(screen.getByText("config.ts")).toBeVisible()
+		expect(screen.getByText("chat:workers.protected")).toBeVisible()
+		expect(screen.getByText("newValue")).toBeVisible()
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+	})
+
+	it("renders formatted activity, literal command output and a formatted final result", () => {
+		const node = {
+			...overview.nodes[0],
+			activity: [
+				{ ts: 1, kind: "text", text: "**Analysis**" },
+				{ ts: 2, kind: "command_output", text: "**literal**" },
+			],
+			result: "Fixed `query`",
+		}
+		render(<WorkerPanel overview={{ ...overview, nodes: [node] }} />)
+		fireEvent.click(screen.getByText("Review API"))
+		expect(screen.getByText("Analysis").tagName).toBe("STRONG")
+		expect(screen.getByText("**literal**").tagName).toBe("PRE")
+		expect(screen.getByText("query").tagName).toBe("CODE")
 	})
 })
