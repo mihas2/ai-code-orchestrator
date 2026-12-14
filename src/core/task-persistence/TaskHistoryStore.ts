@@ -245,6 +245,7 @@ export class TaskHistoryStore {
 		parentId: string
 		parentUpdate: Partial<HistoryItem>
 		childId: string
+		initialChild?: HistoryItem
 		childUpdate: Partial<HistoryItem>
 	}): Promise<void> {
 		return this.withLock(async () => {
@@ -252,7 +253,8 @@ export class TaskHistoryStore {
 
 			// 1. Read current state
 			const parentItem = this.cache.get(parentId)
-			const childItem = this.cache.get(childId)
+			const childItem =
+				this.cache.get(childId) ?? (updates.initialChild?.id === childId ? updates.initialChild : undefined)
 
 			if (!parentItem) {
 				throw new Error(`Parent task ${parentId} not found in history`)
