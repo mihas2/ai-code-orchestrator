@@ -1276,31 +1276,35 @@ export class ClineProvider
 					}),
 				)
 			: ""
-		const raw = await task.requestOrchestrationPlan(
-			redactPlannerContext(goal),
-			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\n${background ? "Earlier conversation (context only, do not repeat completed work): " + background + "\n" : ""}Goal: ${context}`,
-			continuation,
-		)
-		let nodes: ReturnType<typeof parseAndValidatePlan>
-		try {
-			const customModes = await this.customModesManager.getCustomModes()
-			const reviewOnly = isReviewOnlyGoal(goal)
-			nodes = parseAndValidatePlan(raw, {
+		const prompt = `Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; omit them from include and write. Exclusions such as .git/** are allowed in exclude.\n${background ? "Earlier conversation (context only, do not repeat completed work): " + background + "\n" : ""}Goal: ${context}`
+		const customModes = await this.customModesManager.getCustomModes()
+		const validate = (raw: string) => {
+			const nodes = parseAndValidatePlan(raw, {
 				modes: DEFAULT_MODES.map((m) => m.slug),
 				roles: [...DEFAULT_MODES.map((m) => m.slug), ...customModes.map((m) => m.slug)],
-				reviewOnly,
+				reviewOnly: isReviewOnlyGoal(goal),
 				logger: (_level, message) => this.log(message),
 				allowedScopes: [".", this.cwd],
 				maxChildTokens: settings.maxChildTokens,
 				maxRunTokens: settings.maxRunTokens,
 			})
 			validateReviewOnlyPlan(goal, nodes)
+			return nodes
+		}
+		if (task.abort || task !== this.getCurrentTask()) throw new Error("Orchestration root changed during planning")
+		const raw = await task.requestOrchestrationPlan(redactPlannerContext(goal), prompt, continuation)
+		let nodes: ReturnType<typeof parseAndValidatePlan>
+		try {
+			nodes = validate(raw)
 		} catch (error) {
-			const diagnostic = raw.trim().replace(/(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S+/gi, "[REDACTED]")
-			this.log(
-				`[Orchestration planner] ${error instanceof Error ? error.message : String(error)}; response: ${diagnostic.slice(0, 500)}`,
+			if (task.abort || task !== this.getCurrentTask()) throw error
+			const reason = redactPlannerContext(error instanceof Error ? error.message : String(error), 1000)
+			this.log("[Orchestration planner] Retrying rejected plan: " + reason)
+			const retry = await task.streamOrchestrationPlan(
+				prompt + "\nYour previous plan failed validation. Generate a corrected full JSON plan. Errors: " + reason,
+				continuation ? continuation.images : task.metadata.images,
 			)
-			throw error
+			nodes = validate(retry)
 		}
 		for (const node of nodes) {
 			node.inputContract.runId = runId
