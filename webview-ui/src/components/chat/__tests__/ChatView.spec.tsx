@@ -17,6 +17,7 @@ interface ClineMessage {
 	ts: number
 	text?: string
 	partial?: boolean
+	isAnswered?: boolean
 }
 
 interface ExtensionState {
@@ -1110,6 +1111,34 @@ describe("ChatView - Message Queueing Tests", () => {
 				type: "terminalOperation",
 			}),
 		)
+	})
+})
+
+describe("ChatView - delegation approval", () => {
+	it("clears an answered newTask ask and still prompts for the next assignment", async () => {
+		const { queryByText, findByText } = renderChatView()
+		const task = { type: "say" as const, say: "task" as const, ts: 1, text: "Investigate" }
+		const ask = {
+			type: "ask" as const,
+			ask: "tool" as const,
+			ts: 2,
+			partial: false,
+			text: JSON.stringify({ tool: "newTask", mode: "code", content: "Check API" }),
+		}
+		mockPostMessage({ clineMessages: [task, ask] })
+		expect(await findByText("chat:approve.title")).toBeEnabled()
+		expect(queryByText("chat:reject.title")).toBeEnabled()
+
+		// Auto-approval updates the existing ask. No new parent message arrives until the workers return.
+		window.postMessage({ type: "messageUpdated", clineMessage: { ...ask, isAnswered: true } }, "*")
+		await waitFor(() => {
+			expect(queryByText("chat:approve.title")).toBeNull()
+			expect(queryByText("chat:reject.title")).toBeNull()
+		})
+
+		mockPostMessage({ clineMessages: [task, { ...ask, isAnswered: true }, { ...ask, ts: 3 }] })
+		expect(await findByText("chat:approve.title")).toBeEnabled()
+		expect(queryByText("chat:reject.title")).toBeEnabled()
 	})
 })
 
