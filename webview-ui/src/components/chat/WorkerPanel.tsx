@@ -1,7 +1,12 @@
-import React, { useState } from "react"
+import React, { useEffect, useMemo, useState } from "react"
 import type { WorkerOverview } from "@ai-code-orchestrator/types"
 import { useAppTranslation } from "@src/i18n/TranslationContext"
 import { vscode } from "@src/utils/vscode"
+
+import MarkdownBlock from "../common/MarkdownBlock"
+import DiffView from "../common/DiffView"
+import { FollowUpSuggest } from "./FollowUpSuggest"
+import { ReasoningBlock } from "./ReasoningBlock"
 
 type Worker = WorkerOverview["nodes"][number]
 
@@ -9,111 +14,271 @@ function stop(runId: string, nodeId?: string) {
 	vscode.postMessage({ type: "orchestrationCancel", orchestrationRunId: runId, orchestrationNodeId: nodeId })
 }
 
-function formatRequest(text = "") {
+function parseObject(text: string): Record<string, unknown> | undefined {
 	try {
-		const data = JSON.parse(text)
-		if (data && typeof data === "object") {
-			const files = Array.isArray(data.batchFiles) ? data.batchFiles : []
-			return {
-				outside:
-					data.isOutsideWorkspace === true ||
-					files.some((file: { isOutsideWorkspace?: boolean }) => file?.isOutsideWorkspace),
-				text: JSON.stringify(data, null, 2),
-			}
-		}
+		const value = JSON.parse(text)
+		return value && typeof value === "object" && !Array.isArray(value) ? value : undefined
 	} catch {
-		// Plain commands and questions are not JSON.
+		return undefined
 	}
-	return { text, outside: false }
 }
 
-function activityLabel(line: string) {
-	try {
-		const { tool, path, reason } = JSON.parse(line)
-		if (typeof tool === "string" && typeof path === "string")
-			return [tool, path, reason].filter(Boolean).join(" · ")
-	} catch {
-		// A streaming preview can also be partial.
+function Literal({ text }: { text: string }) {
+	return (
+		<pre className="my-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-vscode-editor-background p-2 text-xs">
+			{text}
+		</pre>
+	)
+}
+
+function ToolDetails({ text, pending = false }: { text: string; pending?: boolean }) {
+	const { t } = useAppTranslation()
+	const data = parseObject(text)
+	if (!data) return <Literal text={text} />
+	const files = [
+		data,
+		...[data.batchFiles, data.batchDirs, data.batchDiffs].flatMap((batch) =>
+			Array.isArray(batch)
+				? (batch.filter((file) => file && typeof file === "object") as Record<string, unknown>[])
+				: [],
+		),
+	]
+	const label = [data.tool, data.serverName, data.toolName, data.uri].filter((v) => typeof v === "string").join(" · ")
+	const parameters = Object.entries(data).filter(
+		([key]) =>
+			![
+				"tool",
+				"serverName",
+				"toolName",
+				"uri",
+				"path",
+				"batchFiles",
+				"batchDirs",
+				"batchDiffs",
+				"diff",
+				"content",
+				"originalContent",
+				"isProtected",
+				"isOutsideWorkspace",
+			].includes(key),
+	)
+	return (
+		<div className="my-1 rounded border border-vscode-panel-border p-2">
+			{label && (
+				<div className="flex items-center gap-1 font-mono text-xs">
+					<span aria-hidden className="codicon codicon-tools" />
+					{label}
+				</div>
+			)}
+			{files.some((f) => f.isOutsideWorkspace === true) && (
+				<div className="text-vscode-editorWarning-foreground">{t("chat:workers.outside")}</div>
+			)}
+			{files.some((f) => f.isProtected === true) && (
+				<div className="text-vscode-errorForeground">{t("chat:workers.protected")}</div>
+			)}
+			{files.map((file, index) => {
+				const path = typeof file.path === "string" ? file.path : undefined
+				const diff = typeof file.diff === "string" ? file.diff : undefined
+				const content = typeof file.content === "string" ? file.content : undefined
+				const source = diff ?? content
+				return (
+					<div key={index}>
+						{path && <div className="my-1 break-all font-mono text-xs">{path}</div>}
+						{typeof file.lineSnippet === "string" && <span>{file.lineSnippet}</span>}
+						{source &&
+							(data.tool !== "readFile" || !path || content !== path) &&
+							(/^@@ /m.test(source) ? (
+								<DiffView source={source} filePath={path} />
+							) : (
+								<Literal text={source} />
+							))}
+					</div>
+				)
+			})}
+			{parameters.map(([name, value]) => (
+				<div key={name} className="my-1 text-xs">
+					<span className="text-vscode-descriptionForeground">{name}</span>{" "}
+					{typeof value === "object" ? (
+						<Literal text={JSON.stringify(value, null, 2)} />
+					) : (
+						<code className="whitespace-pre-wrap">{String(value)}</code>
+					)}
+				</div>
+			))}
+			{pending && (
+				<details>
+					<summary className="cursor-pointer text-xs text-vscode-descriptionForeground">JSON</summary>
+					<Literal text={JSON.stringify(data, null, 2)} />
+				</details>
+			)}
+		</div>
+	)
+}
+
+function WorkerMessage({ entry }: { entry: Worker["activity"][number] }) {
+	const { t } = useAppTranslation()
+	if (typeof entry === "string") return <MarkdownBlock markdown={entry} />
+	const { kind, text, ts, partial } = entry
+	switch (kind) {
+		case "tool":
+		case "use_mcp_server":
+			return <ToolDetails text={text} />
+		case "command":
+			return <Literal text={text} />
+		case "command_output":
+			return (
+				<details>
+					<summary className="cursor-pointer text-xs">{t("chat:commandOutput")}</summary>
+					<Literal text={text} />
+				</details>
+			)
+		case "reasoning":
+			return <ReasoningBlock content={text} ts={ts} isStreaming={!!partial} isLast={!!partial} />
+		case "user_feedback":
+			return (
+				<div className="rounded bg-vscode-editor-background p-2">
+					<strong>{t("chat:feedback.youSaid")}</strong>
+					<MarkdownBlock markdown={text} />
+				</div>
+			)
+		case "followup": {
+			const question = parseObject(text)?.question
+			return <MarkdownBlock markdown={typeof question === "string" ? question : text} />
+		}
+		case "error":
+			return (
+				<div className="text-vscode-errorForeground">
+					<MarkdownBlock markdown={text} />
+				</div>
+			)
+		default:
+			return <MarkdownBlock markdown={text} />
 	}
-	return line
 }
 
 function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 	const { t } = useAppTranslation()
 	const [reply, setReply] = useState("")
+	const [editing, setEditing] = useState(false)
+	const [sent, setSent] = useState(false)
 	const request = node.request!
-	const details = request.ask === "command" ? { text: request.text, outside: false } : formatRequest(request.text)
-	const respond = (askResponse: "yesButtonClicked" | "noButtonClicked" | "messageResponse") => {
+	const text = request.text ?? ""
+	const target = {
+		type: "orchestrationWorkerResponse" as const,
+		taskId: node.taskId,
+		instanceId: node.instanceId,
+		orchestrationRunId: runId,
+		orchestrationNodeId: node.id,
+		messageTs: request.ts,
+		executionId: request.executionId,
+	}
+	const respond = (askResponse: "yesButtonClicked" | "noButtonClicked" | "messageResponse", answer = reply) => {
+		if (sent || (askResponse === "messageResponse" && !answer.trim())) return
+		setSent(true)
 		vscode.postMessage({
-			type: "orchestrationWorkerResponse",
-			taskId: node.taskId,
-			instanceId: node.instanceId,
-			orchestrationRunId: runId,
-			orchestrationNodeId: node.id,
-			messageTs: request.ts,
-			executionId: request.executionId,
+			...target,
 			askResponse,
-			text: askResponse === "messageResponse" ? reply.trim() : undefined,
+			text: askResponse === "messageResponse" ? answer.trim() : undefined,
 		})
 	}
-	const approval = ["tool", "command", "use_mcp_server"].includes(request.ask ?? "")
-	const primary =
-		request.ask === "command_output"
-			? t("chat:proceedWhileRunning.title")
-			: request.ask === "api_req_failed"
-				? t("chat:retry.title")
-				: approval
-					? t("chat:approve.title")
-					: t("chat:workers.proceed")
+	const edit = (value: string) => {
+		if (!editing) vscode.postMessage({ ...target, pauseWorkerAutoApproval: true })
+		setEditing(true)
+		setReply(value)
+	}
+	const question = request.ask === "followup"
+	// Worker snapshots arrive during sibling streaming. Keep the countdown stable between snapshots.
+	const data = useMemo(() => (question ? parseObject(text) : undefined), [question, text])
+	const suggestions = useMemo(
+		() =>
+			Array.isArray(data?.suggest)
+				? data.suggest
+						.filter((item) => typeof item?.answer === "string" && item.answer.trim())
+						.map(({ answer }) => ({ answer }))
+				: [],
+		[data],
+	)
+	const tool = request.ask === "tool" || request.ask === "use_mcp_server"
+	const approval = tool || request.ask === "command"
+	const output = request.ask === "command_output"
+	const primary = output
+		? t("chat:proceedWhileRunning.title")
+		: request.ask === "api_req_failed"
+			? t("chat:retry.title")
+			: approval
+				? t("chat:approve.title")
+				: t("chat:workers.proceed")
 	return (
-		<div className="my-2 rounded border border-vscode-focusBorder p-2">
-			<strong>
-				{t("chat:workers.status.waiting")} · {request.ask}
-			</strong>
-			{details.outside && <div className="text-vscode-editorWarning-foreground">{t("chat:workers.outside")}</div>}
+		<fieldset disabled={sent} className="min-w-0 my-2 rounded border border-vscode-focusBorder p-2">
+			<legend className="font-semibold">
+				{question ? t("chat:questions.hasQuestion") : t("chat:workers.status.waiting")}
+			</legend>
 			{request.isProtected && <div className="text-vscode-errorForeground">{t("chat:workers.protected")}</div>}
-			<pre className="whitespace-pre-wrap break-words my-2 text-xs">{details.text}</pre>
-			{request.ask === "followup" ? (
+			{question ? (
 				<>
+					<MarkdownBlock markdown={typeof data?.question === "string" ? data.question : text} />
+					<FollowUpSuggest
+						ts={request.ts}
+						suggestions={suggestions}
+						isAnswered={sent}
+						isFollowUpAutoApprovalPaused={editing}
+						onSuggestionClick={({ answer }, event) =>
+							event?.shiftKey ? edit(answer) : respond("messageResponse", answer)
+						}
+					/>
 					<textarea
+						rows={2}
 						className="w-full bg-vscode-input-background text-vscode-input-foreground"
 						aria-label={t("chat:workers.reply")}
 						value={reply}
-						onChange={(e) => setReply(e.target.value)}
+						onChange={(e) => edit(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+								e.preventDefault()
+								respond("messageResponse")
+							}
+						}}
 					/>
 					<button
 						type="button"
-						className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground"
+						className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground disabled:opacity-50"
 						disabled={!reply.trim()}
 						onClick={() => respond("messageResponse")}>
 						{t("chat:workers.reply")}
 					</button>
 				</>
 			) : (
-				<div className="flex flex-wrap gap-2">
-					<button
-						type="button"
-						className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground"
-						onClick={() => respond("yesButtonClicked")}>
-						{primary}
-					</button>
-					{(approval || request.ask === "command_output") && (
+				<>
+					{tool ? <ToolDetails text={text} pending /> : <Literal text={text} />}
+					<div className="flex flex-wrap gap-2">
 						<button
 							type="button"
-							className="cursor-pointer px-2 py-1 text-vscode-foreground"
-							onClick={() => respond("noButtonClicked")}>
-							{request.ask === "command_output" ? t("chat:killCommand.title") : t("chat:reject.title")}
+							className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground"
+							onClick={() => respond("yesButtonClicked")}>
+							{primary}
 						</button>
-					)}
-				</div>
+						{(approval || output) && (
+							<button
+								type="button"
+								className="cursor-pointer rounded px-2 py-1 bg-vscode-button-secondaryBackground text-vscode-button-secondaryForeground"
+								onClick={() => respond("noButtonClicked")}>
+								{output ? t("chat:killCommand.title") : t("chat:reject.title")}
+							</button>
+						)}
+					</div>
+				</>
 			)}
-		</div>
+		</fieldset>
 	)
 }
 
 function WorkerRow({ runId, node, active }: { runId: string; node: Worker; active: boolean }) {
 	const { t } = useAppTranslation()
 	const [open, setOpen] = useState(false)
+	const waiting = active && !!node.request
+	useEffect(() => {
+		if (waiting) setOpen(true)
+	}, [waiting, node.instanceId, node.request?.ts])
 	const canStop = active && ["planned", "starting", "running", "waiting", "needs_rework"].includes(node.status)
 	const icon =
 		node.status === "running" || node.status === "starting"
@@ -163,23 +328,34 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 					</button>
 				)}
 			</div>
-			{open && (
-				<div className="px-2 pb-2 break-words select-text">
+			{(open || waiting) && (
+				<div hidden={!open} className="px-2 pb-2 break-words select-text text-[0.94em]">
 					<div className="text-xs text-vscode-descriptionForeground">
 						{[node.mode, node.model].filter(Boolean).join(" · ")}
 					</div>
-					<div className="my-1 whitespace-pre-wrap">{node.objective}</div>
-					{node.request && active && (
-						<WorkerRequest key={node.instanceId + "-" + node.request.ts} runId={runId} node={node} />
+					{waiting && (
+						<WorkerRequest key={node.instanceId + "-" + node.request!.ts} runId={runId} node={node} />
 					)}
-					{node.activity.map((line, i) => (
-						<div
-							key={i}
-							className="my-1 font-mono whitespace-pre-wrap text-xs text-vscode-descriptionForeground">
-							{activityLabel(line)}
-						</div>
-					))}
-					{node.result && <div className="mt-2 whitespace-pre-wrap">{node.result}</div>}
+					{open && (
+						<>
+							<MarkdownBlock markdown={node.objective} />
+							{node.activity.map((entry, i) => (
+								<div
+									key={typeof entry === "string" ? i : entry.ts}
+									className="border-t border-vscode-panel-border py-1.5">
+									<WorkerMessage entry={entry} />
+								</div>
+							))}
+							{node.result && (
+								<div className="mt-2 border-t border-vscode-panel-border pt-2">
+									<strong>
+										{node.status === "failed" ? t("chat:error") : t("chat:subtasks.resultContent")}
+									</strong>
+									<MarkdownBlock markdown={node.result} />
+								</div>
+							)}
+						</>
+					)}
 				</div>
 			)}
 		</div>
@@ -194,6 +370,10 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 	const waiting = nodes.filter((n) => n.status === "waiting").length
 	const done = nodes.filter((n) => n.status === "integrated").length
 	const [collapsed, setCollapsed] = useState(false)
+	const requests = nodes.map((node) => node.request?.ts).join(",")
+	useEffect(() => {
+		if (waiting) setCollapsed(false)
+	}, [requests, waiting])
 	return (
 		<section className="mx-3 my-1 shrink-0 rounded border border-vscode-panel-border text-vscode-foreground">
 			<div className="flex items-center gap-2 px-2 py-1">
@@ -226,8 +406,8 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 					</button>
 				)}
 			</div>
-			{!collapsed && (
-				<div className="max-h-[36vh] overflow-y-auto px-2">
+			{(!collapsed || waiting > 0) && (
+				<div hidden={collapsed} className="max-h-[48vh] overflow-y-auto px-2">
 					{nodes.map((node) => (
 						<WorkerRow key={node.id} runId={runId} node={node} active={active} />
 					))}
