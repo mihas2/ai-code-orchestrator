@@ -26,6 +26,28 @@ const plan = (
 
 describe("planner adapter", () => {
 	it("parses a valid plan", () => expect(parseAndValidatePlan(plan(), limits)[0].nodeId).toBe("a"))
+	it("preserves Git exclusions across independent nodes", () => {
+		const exclude = [".git/**", "**/.git/**", ".git"]
+		const nodes = ["n1", "n2", "n3"].map((id) => ({
+			...JSON.parse(plan()).nodes[0],
+			id,
+			fileScopes: { include: ["src"], write: ["src/" + id], exclude },
+		}))
+		const result = parseAndValidatePlan(plan(nodes), limits)
+		expect(result.map((node) => node.inputContract.fileScopes.exclude)).toEqual([exclude, exclude, exclude])
+	})
+	it.each([
+		["include", ".git/**"],
+		["write", ".git/**"],
+		["write", "src\\.git\\config"],
+		["exclude", "../.git/**"],
+		["exclude", "C:\\.git\\**"],
+		["exclude", ".git/\0"],
+	])("rejects unsafe %s scope %s", (field, path) => {
+		const node = JSON.parse(plan()).nodes[0]
+		node.fileScopes[field] = [path]
+		expect(() => parseAndValidatePlan(plan([node]), limits)).toThrow("unsafe_scope:a:" + field + ":" + path)
+	})
 	it("keeps plans with unknown roles and logs a diagnostic", () => {
 		const logger = vi.fn()
 		const result = parseAndValidatePlan(plan([{ ...JSON.parse(plan()).nodes[0], role: "future-role" }]), {
