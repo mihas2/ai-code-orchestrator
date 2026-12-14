@@ -12,7 +12,7 @@ const MESSAGE_PARAMETER_DESCRIPTION = `Initial user instructions or context for 
 
 const TODOS_PARAMETER_DESCRIPTION = `Optional initial todo list written as a markdown checklist; required when the workspace mandates todos`
 
-export default {
+const newTask = {
 	type: "function",
 	function: {
 		name: "new_task",
@@ -39,3 +39,36 @@ export default {
 		},
 	},
 } satisfies OpenAI.Chat.ChatCompletionTool
+
+export default newTask
+
+// Only the coordinator has a runtime that can join concurrent assignments.
+const assignment = {
+	...newTask.function.parameters.properties,
+	write: {
+		type: "array",
+		items: { type: "string" },
+		description:
+			"Workspace-relative files or directories this worker may modify. For parallel writers specify disjoint paths. Omitted scopes serialize writers.",
+	},
+}
+export const coordinatorTaskTool: OpenAI.Chat.ChatCompletionTool = {
+	type: "function",
+	function: {
+		...newTask.function,
+		description: `Delegate one ready assignment, optionally with independent siblings. Call this tool alone. Each assignment runs with a fresh context and the model configured for its mode. Give a self-contained brief, necessary facts, constraints and acceptance criteria only. The tool returns concise reports to YOU. Decide what to do next AFTER reading them. If diagnosis or design determines implementation, request only diagnosis or design now. If evidence is insufficient, clarify with the user. For independent review use reviewer in a subsequent call after implementation. Never schedule speculative fixes, dependent work or review in parallel with its prerequisite.`,
+		parameters: {
+			...newTask.function.parameters,
+			properties: {
+				...assignment,
+				parallel: {
+					type: "array",
+					maxItems: 31,
+					description:
+						"Additional assignments ready NOW, independent of the primary assignment and each other. Do not repeat the primary assignment.",
+					items: { ...newTask.function.parameters, properties: assignment },
+				},
+			},
+		},
+	},
+}
