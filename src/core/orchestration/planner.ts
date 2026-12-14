@@ -36,7 +36,8 @@ export interface PlannerLimits {
 	maxRunTokens?: number
 }
 
-const unsafe = /(^|[\\/])\.\.(?:[\\/]|$)|^(?:[a-zA-Z]:|[\\/]{2})|\0|(^|[\\/])\.git(?:[\\/]|$)/
+const unsafe = /(^|[\\/])\.\.(?:[\\/]|$)|^(?:[a-zA-Z]:|[\\/]{2})|\0/
+const gitMetadata = /(^|[\\/])\.git(?:[\\/]|$)/i
 function within(path: string, allowed: readonly string[]) {
 	return allowed.some(
 		(root) => root === "." || path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`),
@@ -129,8 +130,16 @@ export function parseAndValidatePlan(raw: string, limits: PlannerLimits): PlanNo
 			if (!limits.modes.includes(n.mode)) issues.push(`unsupported_mode:${n.mode}`)
 			if (limits.maxChildTokens !== undefined && n.tokenBudget > limits.maxChildTokens)
 				issues.push(`child_budget:${n.id}`)
-			for (const p of [...n.fileScopes.include, ...(n.fileScopes.write ?? []), ...n.fileScopes.exclude]) {
-				if (unsafe.test(p) || !within(p, limits.allowedScopes)) issues.push(`unsafe_scope:${n.id}:${p}`)
+			for (const field of ["include", "write", "exclude"] as const) {
+				for (const path of n.fileScopes[field] ?? []) {
+					// Excluding Git metadata only narrows access. Path validation still applies to every field.
+					if (
+						unsafe.test(path) ||
+						!within(path, limits.allowedScopes) ||
+						(field !== "exclude" && gitMetadata.test(path))
+					)
+						issues.push(`unsafe_scope:${n.id}:${field}:${path}`)
+				}
 			}
 		}
 		if (
