@@ -155,22 +155,19 @@ function realpathWithMissingLeaf(file: string): string {
 	return path.join(fs.realpathSync.native(current), ...suffix)
 }
 
-function normalizeRelative(file: string, cwd: string): string {
+function outsideWorkspace(relative: string): boolean {
+	return !relative || relative === "." || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)
+}
+
+function normalizeRelative(file: string, cwd: string, field: string) {
 	const workspace = fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd)
 	const absolute = path.resolve(cwd, file)
 	const relative = path.relative(cwd, absolute).split(path.sep).join("/")
-	if (!relative || relative === "." || relative.startsWith("../") || path.isAbsolute(relative))
-		throw new Error(`scope_violation: ${file}`)
+	if (outsideWorkspace(relative)) throw new Error(`scope_violation: ${field} (outside workspace): ${file}`)
 	const real = realpathWithMissingLeaf(absolute)
-	const realRelative = path.relative(workspace, real)
-	if (
-		!realRelative ||
-		realRelative === "." ||
-		realRelative.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(realRelative)
-	)
-		throw new Error(`scope_violation: ${file}`)
-	return relative
+	const canonical = path.relative(workspace, real).split(path.sep).join("/")
+	if (outsideWorkspace(canonical)) throw new Error(`scope_violation: ${field} (outside workspace): ${file}`)
+	return { relative, canonical, absolute }
 }
 
 export function matchesScope(file: string, scope: string): boolean {
@@ -180,25 +177,44 @@ export function matchesScope(file: string, scope: string): boolean {
 	return file === normalized || file.startsWith(`${normalized}/`)
 }
 
-function enforceScopes(result: ResultContract, scopes: FileScopes, cwd: string): ResultContract {
-	const normalize = (file: string) => normalizeRelative(file, cwd)
-	const filesRead = result.filesRead.map(normalize)
-	const filesChanged = result.filesChanged.map(normalize)
+function enforceScopes(
+	result: ResultContract,
+	scopes: FileScopes,
+	cwd: string,
+	allowSupplementalReads = false,
+): ResultContract {
 	const allowedRead = scopes.include.length ? scopes.include : ["."]
 	const allowedWrite = scopes.write?.length ? scopes.write : allowedRead
-	for (const file of filesRead)
+	const supplemental = new Set<string>()
+	const check = (file: string, field: "filesRead" | "filesChanged") => {
+		const { relative, canonical, absolute } = normalizeRelative(file, cwd, field)
+		const paths = relative === canonical ? [relative] : [relative, canonical]
+		if (paths.some((name) => scopes.exclude.some((pattern) => matchesScope(name, pattern))))
+			throw new Error(`scope_violation: ${field} (excluded): ${relative}`)
+		const allowed = field === "filesRead" ? allowedRead : allowedWrite
+		if (paths.every((name) => allowed.some((pattern) => matchesScope(name, pattern)))) return relative
+
+		// Record additional context already read by a worker. Never extend its write or patch scopes.
 		if (
-			!allowedRead.some((scope) => matchesScope(file, scope)) ||
-			scopes.exclude.some((scope) => matchesScope(file, scope))
+			field === "filesRead" &&
+			allowSupplementalReads &&
+			canonical === relative &&
+			!relative.split("/").some((part) => part.startsWith(".")) &&
+			fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()
+		) {
+			supplemental.add(relative)
+			return relative
+		}
+		throw new Error(
+			`scope_violation: ${field} (outside ${field === "filesRead" ? "include" : "write"}): ${relative}`,
 		)
-			throw new Error(`scope_violation: ${file}`)
-	for (const file of filesChanged)
-		if (
-			!allowedWrite.some((scope) => matchesScope(file, scope)) ||
-			scopes.exclude.some((scope) => matchesScope(file, scope))
-		)
-			throw new Error(`scope_violation: ${file}`)
-	return { ...result, filesRead, filesChanged }
+	}
+	const filesChanged = result.filesChanged.map((file) => check(file, "filesChanged"))
+	const filesRead = result.filesRead.map((file) => check(file, "filesRead"))
+	const risks = [...result.risks]
+	if (supplemental.size)
+		risks.push("Additional workspace reads outside planned include: " + [...supplemental].join(", "))
+	return { ...result, filesRead, filesChanged, risks }
 }
 
 function redactContract(result: ResultContract): ResultContract {
@@ -211,6 +227,7 @@ export function extractResultContract(input: {
 	fileScopes: FileScopes
 	cwd: string
 	persistTranscript: boolean
+	allowSupplementalReads?: boolean
 	usage?: Partial<BudgetUsage>
 	route?: ResultContractExtraction["route"]
 }): ResultContractExtraction {
@@ -234,7 +251,9 @@ export function extractResultContract(input: {
 	// assistant example must never mask an invalid or out-of-scope completion.
 	const text = completion?.text ?? assistantText
 	if (!text) throw new Error("result_contract_missing: completed Task has no final completion response")
-	const result = redactContract(enforceScopes(parseWorkerReport(text), input.fileScopes, input.cwd))
+	const result = redactContract(
+		enforceScopes(parseWorkerReport(text), input.fileScopes, input.cwd, input.allowSupplementalReads),
+	)
 	return {
 		result,
 		rawTranscript: input.persistTranscript ? redactResultSecrets(text) : undefined,
