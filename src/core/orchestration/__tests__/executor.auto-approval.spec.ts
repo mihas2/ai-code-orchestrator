@@ -356,7 +356,9 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 	vi.mocked(host.getState).mockResolvedValue({
 		...(await host.getState()),
 		mcpEnabled: false,
-		autoApprovalEnabled: false,
+		autoApprovalEnabled: true,
+		alwaysAllowFollowupQuestions: true,
+		followupAutoApproveTimeoutMs: 30000,
 	})
 	const entered: Task[] = [],
 		answers: string[] = []
@@ -366,6 +368,12 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 		entered.push(this)
 		const { response } = await this.ask("tool", JSON.stringify({ tool: "readFile", path: this.taskId }), false)
 		answers.push(this.taskId + response)
+		if (response === "yesButtonClicked") {
+			await this.say("text", "**Inspecting** the selected file")
+			const question = JSON.stringify({ question: "Which test?", suggest: [{ answer: "Unit" }] })
+			const reply = await this.ask("followup", question, false)
+			answers.push(this.taskId + reply.text)
+		}
 		await attemptCompletionTool.execute(
 			{
 				result: JSON.stringify({
@@ -421,8 +429,26 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 		expect(host.respondToWorker(yes)).toBe(false)
 		await vi.waitFor(() => expect(answers).toEqual([first.taskId! + "yesButtonClicked"]), { timeout: 3000 })
 		expect(host.getChatTask()).toBe(root)
+		await vi.waitFor(() => expect(host.getWorkerOverview()?.nodes[1].request?.ask).toBe("followup"))
+		const followup = host.getWorkerOverview()!.nodes[1]
+		expect(followup.activity).toContainEqual(
+			expect.objectContaining({ kind: "text", text: "**Inspecting** the selected file" }),
+		)
+		expect(JSON.stringify(followup.activity)).not.toContain("Which test?")
+		const pause = { ...answer(followup, "yesButtonClicked"), askResponse: undefined, pauseWorkerAutoApproval: true }
+		expect(host.respondToWorker({ ...pause, orchestrationNodeId: second.id })).toBe(false)
+		expect(host.respondToWorker(pause)).toBe(true)
+		expect(
+			host.respondToWorker({
+				...pause,
+				pauseWorkerAutoApproval: false,
+				askResponse: "messageResponse",
+				text: "Integration",
+			}),
+		).toBe(true)
+		await vi.waitFor(() => expect(answers[1]).toBe(first.taskId! + "Integration"))
 		expect(host.respondToWorker(answer(second, "noButtonClicked"))).toBe(true)
-		await vi.waitFor(() => expect(answers[1]).toBe(second.taskId! + "noButtonClicked"), { timeout: 3000 })
+		await vi.waitFor(() => expect(answers[2]).toBe(second.taskId! + "noButtonClicked"), { timeout: 3000 })
 		await vi.waitFor(() => expect(host.getChatTask()).toBe(root))
 		await vi.waitFor(async () => expect((await svc.getSnapshot("run")).run.status).toBe("completed"))
 		expect(root.finishOrchestration).toHaveBeenCalledWith(
