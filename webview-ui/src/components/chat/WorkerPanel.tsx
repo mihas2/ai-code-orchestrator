@@ -310,13 +310,15 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 			? "loading codicon-modifier-spin"
 			: node.status === "waiting"
 				? "bell"
-				: node.status === "integrated"
-					? "check"
-					: node.status === "failed"
-						? "error"
-						: node.status === "canceled"
-							? "debug-stop"
-							: "clock"
+				: node.status === "partial"
+					? "info"
+					: node.status === "integrated"
+						? "check"
+						: node.status === "failed"
+							? "error"
+							: node.status === "canceled"
+								? "debug-stop"
+								: "clock"
 	const status = t("chat:workers.status." + node.status, { defaultValue: node.status })
 	return (
 		<div className="border-t border-vscode-panel-border">
@@ -328,6 +330,11 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 					onClick={() => setOpen(!open)}
 					title={node.title}>
 					<span aria-hidden className={"codicon codicon-chevron-" + (open ? "down" : "right")} />
+					<span
+						className="shrink-0 rounded px-1 text-xs bg-vscode-badge-background text-vscode-badge-foreground"
+						title={node.model}>
+						{node.mode}
+					</span>
 					<span className="flex-1 min-w-0 truncate">{node.title}</span>
 					{context && context.window > 0 && (
 						<span
@@ -363,7 +370,7 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 			{(open || waiting) && (
 				<div hidden={!open} className="px-2 pb-2 break-words select-text text-[0.94em]">
 					<div className="text-xs text-vscode-descriptionForeground">
-						{[node.mode, node.model].filter(Boolean).join(" · ")}
+						{node.model && node.model !== node.mode ? node.model : null}
 					</div>
 					{node.waitingFor?.map((title, i) => (
 						<div key={i} className="text-xs text-vscode-descriptionForeground">
@@ -467,7 +474,9 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 
 export default function WorkerPanel({ overview }: { overview: WorkerOverview }) {
 	const { t } = useAppTranslation()
-	const { nodes, runId, limit, status } = overview
+	const { runId, limit, status } = overview
+	const nodes = overview.nodes.filter((n) => !n.previous)
+	const previous = overview.nodes.filter((n) => n.previous)
 	const active = !["completed", "failed", "canceled"].includes(status)
 	const running = nodes.filter((n) => n.status === "running").length
 	const waiting = nodes.filter((n) => n.status === "waiting").length
@@ -509,28 +518,36 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 					</button>
 				)}
 			</div>
-			{
-				<div hidden={collapsed} className="max-h-[48vh] overflow-y-auto px-2">
-					{nodes.map((node) => (
-						<WorkerRow
-							key={[runId, node.id, node.instanceId].join(":")}
-							runId={runId}
-							node={node}
-							active={active}
-						/>
-					))}
-					{overview.needsPlanApproval && (
-						<button
-							type="button"
-							className="cursor-pointer rounded px-2 py-1 mb-2 bg-vscode-button-background text-vscode-button-foreground"
-							onClick={() =>
-								vscode.postMessage({ type: "orchestrationApprovePlan", orchestrationRunId: runId })
-							}>
-							{t("chat:workers.approvePlan")}
-						</button>
-					)}
-				</div>
-			}
+			<div hidden={collapsed} className="max-h-[48vh] overflow-y-auto px-2">
+				{nodes.map((node) => (
+					<WorkerRow
+						key={[runId, node.id, node.instanceId].join(":")}
+						runId={runId}
+						node={node}
+						active={active}
+					/>
+				))}
+				{previous.length > 0 && (
+					<details className="border-t border-vscode-panel-border py-1">
+						<summary className="cursor-pointer text-xs text-vscode-descriptionForeground">
+							{t("chat:workers.history")} · {previous.length}
+						</summary>
+						{previous.map((node) => (
+							<WorkerRow key={node.id} node={node} runId={runId} active={false} />
+						))}
+					</details>
+				)}
+				{overview.needsPlanApproval && (
+					<button
+						type="button"
+						className="cursor-pointer rounded px-2 py-1 mb-2 bg-vscode-button-background text-vscode-button-foreground"
+						onClick={() =>
+							vscode.postMessage({ type: "orchestrationApprovePlan", orchestrationRunId: runId })
+						}>
+						{t("chat:workers.approvePlan")}
+					</button>
+				)}
+			</div>
 		</section>
 	)
 }
