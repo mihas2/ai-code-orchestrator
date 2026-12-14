@@ -6,6 +6,7 @@ import { vscode } from "@src/utils/vscode"
 import MarkdownBlock from "../common/MarkdownBlock"
 import DiffView from "../common/DiffView"
 import { FollowUpSuggest } from "./FollowUpSuggest"
+import { ContextWindowProgress } from "./ContextWindowProgress"
 import { ReasoningBlock } from "./ReasoningBlock"
 
 type Worker = WorkerOverview["nodes"][number]
@@ -145,6 +146,13 @@ function WorkerMessage({ entry }: { entry: Worker["activity"][number] }) {
 			const question = parseObject(text)?.question
 			return <MarkdownBlock markdown={typeof question === "string" ? question : text} />
 		}
+		case "condense_context":
+			return (
+				<div className="text-xs">
+					{t("chat:contextManagement.condensation.title")} · {text}
+				</div>
+			)
+		case "condense_context_error":
 		case "error":
 			return (
 				<div className="text-vscode-errorForeground">
@@ -228,7 +236,8 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 					/>
 					<textarea
 						rows={2}
-						className="w-full bg-vscode-input-background text-vscode-input-foreground"
+						placeholder={t("chat:typeMessage")}
+						className="w-full rounded border border-vscode-input-border p-2 bg-vscode-input-background text-vscode-input-foreground"
 						aria-label={t("chat:workers.reply")}
 						value={reply}
 						onChange={(e) => edit(e.target.value)}
@@ -275,6 +284,22 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 function WorkerRow({ runId, node, active }: { runId: string; node: Worker; active: boolean }) {
 	const { t } = useAppTranslation()
 	const [open, setOpen] = useState(false)
+	const [draft, setDraft] = useState("")
+	const context = node.context
+	const live = active && node.taskId && node.instanceId && ["running", "waiting"].includes(node.status)
+	const action = (workerAction: "condense" | "note") => {
+		if (!live || (workerAction === "note" && !draft.trim())) return
+		vscode.postMessage({
+			type: "orchestrationWorkerResponse",
+			taskId: node.taskId,
+			instanceId: node.instanceId,
+			orchestrationRunId: runId,
+			orchestrationNodeId: node.id,
+			workerAction,
+			text: workerAction === "note" ? draft.trim() : undefined,
+		})
+		if (workerAction === "note") setDraft("")
+	}
 	const waiting = active && !!node.request
 	useEffect(() => {
 		if (waiting) setOpen(true)
@@ -304,6 +329,13 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 					title={node.title}>
 					<span aria-hidden className={"codicon codicon-chevron-" + (open ? "down" : "right")} />
 					<span className="flex-1 min-w-0 truncate">{node.title}</span>
+					{context && context.window > 0 && (
+						<span
+							className="text-xs text-vscode-descriptionForeground"
+							title={t("chat:task.contextWindow")}>
+							{Math.round((context.tokens * 100) / context.window)}%
+						</span>
+					)}
 					<span
 						className={
 							"flex items-center gap-1 text-xs " +
@@ -333,6 +365,77 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 					<div className="text-xs text-vscode-descriptionForeground">
 						{[node.mode, node.model].filter(Boolean).join(" · ")}
 					</div>
+					{node.waitingFor?.map((title, i) => (
+						<div key={i} className="text-xs text-vscode-descriptionForeground">
+							<span aria-hidden className="codicon codicon-clock" /> {title}
+						</div>
+					))}
+					{context && (
+						<div className="flex flex-wrap items-center gap-2 my-1 text-xs">
+							{context.window > 0 && (
+								<ContextWindowProgress
+									contextWindow={context.window}
+									contextTokens={context.tokens}
+									maxTokens={context.maxOutput}
+								/>
+							)}
+							{live && (
+								<button
+									type="button"
+									className="flex items-center gap-1 cursor-pointer rounded px-2 py-1 bg-vscode-button-secondaryBackground text-vscode-button-secondaryForeground disabled:opacity-60"
+									disabled={!!context.condense}
+									onClick={() => action("condense")}>
+									<span
+										aria-hidden
+										className={
+											"codicon codicon-" +
+											(context.condense === "queued"
+												? "clock"
+												: context.condense
+													? "loading codicon-modifier-spin"
+													: "fold")
+										}
+									/>
+									{context.condense === "running"
+										? t("chat:contextManagement.condensation.inProgress")
+										: t("chat:task.condenseContext")}
+								</button>
+							)}
+						</div>
+					)}
+					{live && !!context?.queued && (
+						<div role="status" className="text-xs">
+							{t("chat:queuedMessages.title")} · {context.queued}
+						</div>
+					)}
+					{live && node.request?.ask !== "followup" && (
+						<div className="flex items-center gap-1 my-2 rounded border border-vscode-input-border bg-vscode-input-background focus-within:border-vscode-focusBorder p-1">
+							<textarea
+								rows={1}
+								placeholder={t("chat:typeMessage")}
+								aria-label={t("chat:sendMessage") + " · " + node.title}
+								value={draft}
+								className="flex-1 min-w-0 resize-y bg-transparent text-vscode-input-foreground p-1"
+								onChange={(e) => setDraft(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+										e.preventDefault()
+										e.stopPropagation()
+										action("note")
+									}
+								}}
+							/>
+							<button
+								type="button"
+								title={t("chat:sendMessage")}
+								aria-label={t("chat:sendMessage")}
+								disabled={!draft.trim()}
+								className="rounded cursor-pointer bg-vscode-button-background text-vscode-button-foreground p-1 disabled:opacity-50"
+								onClick={() => action("note")}>
+								<span aria-hidden className="codicon codicon-send" />
+							</button>
+						</div>
+					)}
 					{waiting && (
 						<WorkerRequest key={node.instanceId + "-" + node.request!.ts} runId={runId} node={node} />
 					)}
@@ -406,10 +509,15 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 					</button>
 				)}
 			</div>
-			{(!collapsed || waiting > 0) && (
+			{
 				<div hidden={collapsed} className="max-h-[48vh] overflow-y-auto px-2">
 					{nodes.map((node) => (
-						<WorkerRow key={node.id} runId={runId} node={node} active={active} />
+						<WorkerRow
+							key={[runId, node.id, node.instanceId].join(":")}
+							runId={runId}
+							node={node}
+							active={active}
+						/>
 					))}
 					{overview.needsPlanApproval && (
 						<button
@@ -422,7 +530,7 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 						</button>
 					)}
 				</div>
-			)}
+			}
 		</section>
 	)
 }
