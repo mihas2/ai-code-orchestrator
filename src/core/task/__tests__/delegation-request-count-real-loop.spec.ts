@@ -553,6 +553,43 @@ describe("Orchestrator parent conversation", () => {
 		expect(provider.getCurrentTask()).toBe(root)
 	})
 
+	it("repairs a rejected plan once without duplicating the user turn or dispatch", async () => {
+		const { root, provider, service } = parent()
+		const api = plan(root).mockImplementationOnce(async function* () {
+			yield { type: "text", text: "invalid JSON" }
+		})
+		await provider.runOrchestrationTurn(root)
+		expect(api).toHaveBeenCalledTimes(2)
+		expect(JSON.stringify(api.mock.calls[1])).toContain("malformed JSON")
+		expect(root.apiConversationHistory.filter((m) => m.role === "user")).toHaveLength(1)
+		expect(root.clineMessages.filter((m) => m.say === "api_req_started")).toHaveLength(2)
+		expect(service.start).toHaveBeenCalledTimes(1)
+		expect(service.dispatch).toHaveBeenCalledTimes(1)
+	})
+
+	it("stops after two invalid plans and leaves the parent available for a follow-up", async () => {
+		const { root, provider, service } = parent()
+		const api = plan(root).mockImplementation(async function* () {
+			yield { type: "text", text: "invalid JSON" }
+		})
+		await provider.runOrchestrationTurn(root, { text: "Review changes" })
+		expect(api).toHaveBeenCalledTimes(2)
+		expect(root.clineMessages.filter((m) => m.say === "user_feedback")).toHaveLength(1)
+		expect(service.start).not.toHaveBeenCalled()
+		expect(root.ask).toHaveBeenCalledWith("resume_task")
+	})
+
+	it("does not retry a rejected plan after the parent was replaced", async () => {
+		const { root, provider, service } = parent()
+		const api = plan(root).mockImplementationOnce(async function* () {
+			provider.clineStack = []
+			yield { type: "text", text: "invalid JSON" }
+		})
+		await provider.runOrchestrationTurn(root)
+		expect(api).toHaveBeenCalledTimes(1)
+		expect(service.start).not.toHaveBeenCalled()
+	})
+
 	it("keeps plan approval and ignores replies from a replaced parent", async () => {
 		const { root, provider, service } = parent()
 		const api = plan(root)
