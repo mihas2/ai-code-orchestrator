@@ -729,16 +729,18 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 						startTask: false,
 						initialStatus: "active",
 					})
+					await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
 					try {
 						const run = await provider.planOrchestration(resolved.text, `run:${root.taskId}`, root.taskId)
-						await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
 						if (!run.settingsSnapshot.requirePlanApproval)
 							await (await provider.getOrchestrationService()).dispatch(run.runId)
 					} catch (error) {
-						await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
-						vscode.window.showErrorMessage(
-							`Failed to plan orchestration: ${error instanceof Error ? error.message : String(error)}`,
-						)
+						if (!root.abort && root === provider.getCurrentTask()) {
+							await root.finishOrchestration(
+								"error",
+								`Failed to plan orchestration: ${error instanceof Error ? error.message : String(error)}`,
+							)
+						}
 					}
 					break
 				}
