@@ -94,6 +94,16 @@ describe("WorkerPanel", () => {
 		expect(screen.queryByText("chat:task.condenseContext")).toBeNull()
 	})
 
+	it("keeps earlier work visible without exposing stale requests or actions", () => {
+		const old = { ...overview.nodes[1], previous: true, title: "Earlier review", id: "old" }
+		render(<WorkerPanel overview={{ ...overview, nodes: [overview.nodes[0], old] }} />)
+		fireEvent.click(screen.getByText(/chat:workers.history/))
+		fireEvent.click(screen.getByText("Earlier review"))
+		expect(screen.queryByText("ls internal")).toBeNull()
+		expect(screen.queryByRole("textbox")).toBeNull()
+		expect(screen.queryByText("chat:approve.title")).toBeNull()
+		expect(screen.getByText(/chat:workers.title/)).toHaveTextContent("1")
+	})
 	it("allows stopping one worker or the entire run, even while collapsed", () => {
 		render(<WorkerPanel overview={overview} />)
 		fireEvent.click(screen.getByRole("button", { name: "chat:workers.stop · Review DB" }))
