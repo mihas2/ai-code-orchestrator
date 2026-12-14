@@ -1012,6 +1012,8 @@ export class NativeToolCallParser {
 							mode: args.mode,
 							message: args.message,
 							todos: args.todos,
+							...(args.write !== undefined && { write: args.write }),
+							...(args.parallel !== undefined && { parallel: args.parallel }),
 						} as NativeArgsFor<TName>
 					}
 					break
