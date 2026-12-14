@@ -328,7 +328,12 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			apiConversationHistory: [],
 			abortTask: vi.fn(async () => undefined),
 		})
-		const root = Object.assign(new EventEmitter(), { taskId: "root", say: vi.fn(), getTokenUsage: vi.fn() })
+		const root = Object.assign(new EventEmitter(), {
+			taskId: "root",
+			say: vi.fn(),
+			finishOrchestration: vi.fn(),
+			getTokenUsage: vi.fn(),
+		})
 		provider.getCurrentTask = vi.fn(() => root)
 		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
@@ -379,7 +384,7 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		expect(snapshot.nodes[0].status).toBe(isolated ? "ready_to_integrate" : "integrated")
 		if (!isolated) {
 			expect(snapshot.run.status).toBe("completed")
-			expect(root.say).toHaveBeenCalledWith("completion_result", "completed")
+			expect(root.finishOrchestration).toHaveBeenCalledWith("completion_result", "completed")
 		}
 		expect(snapshot.nodes[0].outputContract).toEqual({
 			...resultContract,
@@ -397,7 +402,12 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			clineMessages: [],
 			apiConversationHistory: [],
 		})
-		const root = Object.assign(new EventEmitter(), { taskId: "root", say: vi.fn(), getTokenUsage: vi.fn() })
+		const root = Object.assign(new EventEmitter(), {
+			taskId: "root",
+			say: vi.fn(),
+			finishOrchestration: vi.fn(),
+			getTokenUsage: vi.fn(),
+		})
 		provider.getCurrentTask = vi.fn(() => root)
 		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
