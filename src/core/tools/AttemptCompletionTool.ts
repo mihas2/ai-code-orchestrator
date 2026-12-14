@@ -109,6 +109,12 @@ export class AttemptCompletionTool extends BaseTool<"attempt_completion"> {
 				}
 			}
 
+			// A clarification may arrive while the final answer is streaming. Give it a turn.
+			if (task.workerPermissions && task.hasWorkerNotes) {
+				pushToolResult(formatResponse.toolError("Read the pending user clarification before completing."))
+				return
+			}
+
 			task.consecutiveMistakeCount = 0
 
 			await task.say("completion_result", result, undefined, false)
