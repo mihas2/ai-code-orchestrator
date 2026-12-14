@@ -98,7 +98,13 @@ import {
 	validateReviewOnlyPlan,
 } from "../orchestration/planner"
 import type { ClineMessage, TodoItem } from "@ai-code-orchestrator/types"
-import { readApiMessages, saveApiMessages, saveTaskMessages, TaskHistoryStore } from "../task-persistence"
+import {
+	type ApiMessage,
+	readApiMessages,
+	saveApiMessages,
+	saveTaskMessages,
+	TaskHistoryStore,
+} from "../task-persistence"
 import { readTaskMessages } from "../task-persistence/taskMessages"
 import { getNonce } from "./getNonce"
 import { getUri } from "./getUri"
@@ -1015,6 +1021,7 @@ export class ClineProvider
 			((await this.contextProxy.getValue("orchestrationSettings"))?.orchestratorModeSlug ?? "orchestrator")
 		) {
 			try {
+				if (!historyItem.parentTaskId) await this.restorePlannerHistory(historyItem.id)
 				const snapshot = await new GlobalStateOrchestrationPersistence(this.context.globalState).load(
 					"run:" + historyItem.id,
 				)
@@ -1135,22 +1142,39 @@ export class ClineProvider
 		return task
 	}
 
+	// Older planner-only roots wrote the chat but never opened an API conversation.
+	// Restore only missing files, before Task starts reading history. Leave corrupt
+	// files and legacy claude_messages.json to the existing persistence layer.
+	private async restorePlannerHistory(taskId: string) {
+		const globalStoragePath = this.contextProxy.globalStorageUri.fsPath
+		const { getTaskDirectoryPath } = await import("../../utils/storage")
+		const dir = await getTaskDirectoryPath(globalStoragePath, taskId)
+		const files = await fs.readdir(dir)
+		if (files.includes(GlobalFileNames.apiConversationHistory) || files.includes("claude_messages.json")) return
+		const messages = await readTaskMessages({ taskId, globalStoragePath })
+		const first = messages[0]
+		if (first?.say !== "text" || !first.text || messages.some((m) => m.say === "api_req_started")) return
+		const history: ApiMessage[] = [{ role: "user", content: redactPlannerContext(first.text), ts: first.ts }]
+		const result = findLast(messages.slice(1), (m) => m.say === "completion_result" || m.say === "text")
+		if (result?.text) history.push({ role: "assistant", content: result.text, ts: result.ts })
+		await saveApiMessages({ taskId, globalStoragePath, messages: history })
+	}
+
 	public async planOrchestration(
 		goal: string,
 		runId: string,
 		rootTaskId: string,
 	): Promise<import("../orchestration/types").OrchestrationRun> {
 		const task = this.getCurrentTask()
-		if (!task?.api.completePrompt) throw new Error("Selected provider does not support planner completion")
+		if (!task || task.abort || task.taskId !== rootTaskId) throw new Error("Orchestration root unavailable")
 		const settings =
 			(await this.contextProxy.getValue("orchestrationSettings")) ??
 			(await import("@ai-code-orchestrator/types")).DEFAULT_ORCHESTRATION_SETTINGS
 		if ((await this.getMode()) !== (settings?.orchestratorModeSlug ?? "orchestrator"))
 			throw new Error("Orchestration is only available in orchestrator mode")
-		await task.say("text", goal)
-		task.isInitialized = true
 		const context = redactPlannerContext(`${goal}\nWorkspace: ${this.cwd}`)
-		const raw = await task.api.completePrompt(
+		const raw = await task.requestOrchestrationPlan(
+			redactPlannerContext(goal),
 			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\nGoal: ${context}`,
 		)
 		let nodes: ReturnType<typeof parseAndValidatePlan>
@@ -1418,18 +1442,23 @@ export class ClineProvider
 									return "- " + icon + " " + n.mode + " · " + n.title
 								})
 								.join("\n")
-							await root.say("text", summary)
+							await root.finishOrchestration("text", summary)
 						} else if (event.type === "orchestrationCompleted" && snapshot.synthesis) {
 							const summary = snapshot.synthesis.nodeSummaries
 								.map((n) => n.summary)
 								.filter(Boolean)
 								.join("\n\n")
-							await root.say("completion_result", summary || snapshot.synthesis.summary)
+							await root.finishOrchestration("completion_result", summary || snapshot.synthesis.summary)
 							root.emit(
 								AiCodeOrchestratorEventName.TaskCompleted,
 								root.taskId,
 								root.getTokenUsage(),
 								root.toolUsage,
+							)
+						} else if (snapshot.run.status === "failed") {
+							await root.finishOrchestration(
+								"error",
+								snapshot.run.error?.message || "Orchestration failed",
 							)
 						} else if (event.type === "nodeStatusChanged" && event.payload.status === "failed") {
 							const failed = snapshot.nodes.find((n) => n.nodeId === event.payload.nodeId)
