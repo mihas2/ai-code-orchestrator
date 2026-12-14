@@ -35,6 +35,7 @@ import * as vscode from "vscode"
 import type { GlobalState, ProviderSettings } from "@ai-code-orchestrator/types"
 
 import { Task } from "../Task"
+import { extractResultContract } from "../../orchestration/resultContract"
 import { ClineProvider } from "../../webview/ClineProvider"
 import { ContextProxy } from "../../config/ContextProxy"
 import type { ApiStream, ApiStreamChunk } from "../../../api/transform/stream"
@@ -155,7 +156,7 @@ function makeControlledAttemptApiRequest(chunkSequences: ApiStreamChunk[][]) {
 	return { generatorFn: controlled, spy }
 }
 
-function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][]) {
+function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], worker = false) {
 	const mockExtensionContext = createMockExtensionContext()
 	const mockOutputChannel = createMockOutputChannel()
 
@@ -195,6 +196,7 @@ function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][]) {
 		parentTask: { taskId: "parent-1", workspacePath: "/mock/workspace/path" } as any,
 		taskId: "child-1",
 		startTask: false,
+		workerPermissions: worker ? { allowWorkerCommands: false, allowWorkerMcp: false } : undefined,
 	})
 
 	// The SINGLE mocked boundary: the real, public, documented network/provider
@@ -227,6 +229,60 @@ describe("Child delegation - real API request count through the real Task loop (
 	afterEach(() => {
 		vi.restoreAllMocks()
 	})
+
+	it.each([true, false])(
+		"allows one report correction in the same worker loop (corrected: %s)",
+		async (corrected) => {
+			const finding = {
+				id: "f1",
+				severity: "note",
+				message: "Traffic type",
+				file: "report.ts",
+				line: 42,
+				acceptanceCriterionRef: "filter",
+			}
+			const invalid = JSON.stringify(finding)
+			const final = corrected
+				? JSON.stringify({
+						contractVersion: 1,
+						status: "completed",
+						summary: "Located filter",
+						filesRead: [],
+						filesChanged: [],
+						artifactRefs: [],
+						tests: [],
+						assumptions: [],
+						risks: [],
+						openQuestions: [],
+						nextActions: [],
+						findings: [finding],
+					})
+				: invalid
+			const { child, mockProvider, attemptApiRequestSpy } = createChildTaskWithControlledApi(
+				[
+					[toolCallChunk("tool-1", "attempt_completion", { result: invalid })],
+					[toolCallChunk("tool-2", "attempt_completion", { result: final })],
+				],
+				true,
+			)
+
+			await (child as any).initiateTaskLoop([{ type: "text", text: "Review traffic filter" }])
+
+			expect(attemptApiRequestSpy).toHaveBeenCalledTimes(2)
+			expect(mockProvider.reopenParentFromDelegation).not.toHaveBeenCalled()
+			expect(child.clineMessages.filter((m) => m.say === "completion_result").map((m) => m.text)).toEqual([final])
+			const extract = () =>
+				extractResultContract({
+					completionMessages: child.clineMessages,
+					apiHistory: child.apiConversationHistory,
+					fileScopes: { include: ["."], exclude: [] },
+					cwd: child.cwd,
+					persistTranscript: false,
+				})
+			if (corrected) expect(extract().result.findings).toEqual([finding])
+			else expect(extract).toThrow("result_contract_invalid")
+		},
+	)
 
 	it("SUCCESS: a completed+approved attempt_completion delegation results in EXACTLY ONE API request - the old child does not make a second request", async () => {
 		// Single call sequence: model immediately calls attempt_completion.
