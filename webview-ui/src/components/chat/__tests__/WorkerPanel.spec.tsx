@@ -63,6 +63,37 @@ describe("WorkerPanel", () => {
 		})
 	})
 
+	it("shows individual context and sends guidance without approving a pending command", () => {
+		const worker = { ...overview.nodes[1], context: { tokens: 500, window: 2000, queued: 0 } }
+		const show = (status: string) => (
+			<TooltipProvider>
+				<WorkerPanel overview={{ ...overview, status, nodes: [worker] }} />
+			</TooltipProvider>
+		)
+		const { rerender } = render(show("running"))
+		expect(screen.getByText("25%")).toBeVisible()
+		expect(screen.getByTestId("context-tokens-count")).toHaveTextContent("500")
+		fireEvent.click(screen.getByText("chat:task.condenseContext"))
+		const target = {
+			type: "orchestrationWorkerResponse",
+			taskId: "child",
+			instanceId: "instance",
+			orchestrationRunId: "run",
+			orchestrationNodeId: "b",
+		}
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ ...target, workerAction: "condense" })
+		const input = screen.getByRole("textbox")
+		fireEvent.change(input, { target: { value: "Look at tests" } })
+		fireEvent.keyDown(input, { key: "Enter", shiftKey: true })
+		expect(vscode.postMessage).toHaveBeenCalledTimes(1)
+		fireEvent.keyDown(input, { key: "Enter" })
+		expect(vscode.postMessage).toHaveBeenLastCalledWith({ ...target, workerAction: "note", text: "Look at tests" })
+		expect(screen.getByText("chat:approve.title")).toBeEnabled()
+		rerender(show("completed"))
+		expect(screen.queryByRole("textbox")).toBeNull()
+		expect(screen.queryByText("chat:task.condenseContext")).toBeNull()
+	})
+
 	it("allows stopping one worker or the entire run, even while collapsed", () => {
 		render(<WorkerPanel overview={overview} />)
 		fireEvent.click(screen.getByRole("button", { name: "chat:workers.stop · Review DB" }))
