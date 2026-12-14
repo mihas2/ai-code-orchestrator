@@ -136,6 +136,8 @@ export interface OrchestrationNode {
 	error?: ErrorRecord
 }
 export interface OrchestrationRun {
+	/** Native tool invocation awaiting these workers, absent on legacy plans. */
+	toolCallId?: string
 	schemaVersion: 1
 	runId: string
 	rootTaskId: string
@@ -199,6 +201,7 @@ export interface PlanNodeInput {
 	maxAttempts?: number
 }
 export interface StartOrchestrationInput {
+	toolCallId?: string
 	runId: string
 	rootTaskId: string
 	goal: string
