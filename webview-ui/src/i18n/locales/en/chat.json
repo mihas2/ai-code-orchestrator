@@ -9,10 +9,12 @@
 		"reply": "Reply",
 		"proceed": "Continue",
 		"outside": "File outside the workspace",
-		"draft": "Draft your next task. Reply to workers in their cards.",
+		"draft": "Message the orchestrator after these tasks…",
+		"history": "Earlier subtasks",
 		"protected": "Protected file",
 		"approvePlan": "Approve plan",
 		"status": {
+			"partial": "Partial",
 			"planned": "Queued",
 			"blocked": "Blocked",
 			"starting": "Starting",
