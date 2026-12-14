@@ -139,7 +139,7 @@ export class GitWorkerWorkspaceRegistry {
 				!allowed.some((scope) => matchesScope(file, scope)) ||
 				scopes.exclude.some((scope) => matchesScope(file, scope))
 			)
-				throw new Error(`scope_violation: ${file}`)
+				throw new Error(`scope_violation: worktree diff (outside write or excluded): ${file}`)
 		}
 		const patch = await git(
 			cwd,
