@@ -317,6 +317,22 @@ export class OrchestrationService implements OrchestratorService {
 			await this.cancel(id, s.run.rootTaskId)
 			return
 		}
+		// A failed node can leave an otherwise live DAG with no worker to prompt the parent.
+		const failures = s.nodes.filter((node) => node.status === "failed")
+		if (
+			failures.length &&
+			!s.run.activeNodeIds.length &&
+			!terminalRun.has(s.run.status) &&
+			!s.pendingApproval &&
+			s.nodes.every((node) => terminalNode.has(node.status) || node.status === "blocked")
+		) {
+			await this.saveEvent(
+				s,
+				"orchestrationError",
+				{ status: "workers_failed", nodeIds: failures.map((node) => node.nodeId) },
+				"workers-failed:" + JSON.stringify(failures.map((node) => [node.nodeId, node.attempt])),
+			)
+		}
 		await this.persist(s)
 	}
 
@@ -498,7 +514,32 @@ export class OrchestrationService implements OrchestratorService {
 			terminalRun.has(s.run.status)
 		)
 			throw new Error("Node cannot be retried or reworked")
-		n.status = "planned"
+		this.requeue(s, [n])
+		await this.persist(s)
+		await this.dispatch(id)
+	}
+
+	// Explicit Resume retries the failed batch once, preserving integrated results and usage.
+	async retryFailedWorkers(id: string, expectedRootTaskId: string) {
+		await this.enqueueCompletion(id, async () => {
+			const s = await this.require(id, expectedRootTaskId, true)
+			if (terminalRun.has(s.run.status) || s.run.activeNodeIds.length || s.pendingApproval) return
+			const failed = s.nodes.filter((node) => node.status === "failed")
+			if (!failed.length) return
+			if (failed.some((node) => !node.error?.recoverable || node.attempt >= node.maxAttempts))
+				throw new Error("Worker retry unavailable or limit reached. Send a new instruction to replan.")
+			this.requeue(s, failed)
+			await this.persist(s)
+			await this.dispatchReady(id)
+		})
+	}
+
+	private requeue(s: OrchestrationSnapshot, nodes: OrchestrationNode[]) {
+		for (const node of nodes) {
+			node.status = "planned"
+			delete node.error
+			delete node.timestamps.failed
+		}
 		// A retry can unblock a whole chain, including nodes listed before their dependencies.
 		for (const dependent of s.nodes)
 			if (dependent.status === "blocked") {
@@ -506,10 +547,8 @@ export class OrchestrationService implements OrchestratorService {
 				delete dependent.timestamps.blocked
 			}
 		this.blockFailedDependencies(s)
-		delete n.error
-		await this.persist(s)
-		await this.dispatch(id)
 	}
+
 	cancelNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
 		return this.enqueueCompletion(id, () => this.stopNode(id, nodeId, expectedRootTaskId, reason))
 	}
