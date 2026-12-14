@@ -254,6 +254,7 @@ export interface WorkerOverview {
 			condense?: "queued" | "running"
 			queued: number
 		}
+		previous?: boolean
 		waitingFor?: string[]
 		activity: Array<string | { ts: number; kind: string; text: string; partial?: boolean }>
 		result?: string
