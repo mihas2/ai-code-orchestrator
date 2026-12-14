@@ -91,6 +91,7 @@ import { getTaskDirectoryPath } from "../../utils/storage"
 // prompts
 import { formatResponse } from "../prompts/responses"
 import { SYSTEM_PROMPT } from "../prompts/system"
+import { coordinatorTaskTool } from "../prompts/tools/native-tools/new_task"
 import { buildNativeToolsArrayWithRestrictions } from "./build-tools"
 
 // core modules
@@ -486,7 +487,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	didToolFailInCurrentTurn = false
 	didCompleteReadingStream = false
 	private _started = false
-	private readonly orchestrationRoot: boolean
+	readonly orchestrationRoot: boolean
 	private completionStatus: TaskCompletionStatus = TaskCompletionStatus.RUNNING
 	// No streaming parser is required.
 	assistantMessageParser?: undefined
@@ -1598,10 +1599,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// The state is mutable if the message is complete and the task will
 		// block (via the `pWaitFor`).
 		const isBlocking = !(this.askResponse !== undefined || this.lastMessageTs !== askTs)
-		const isMessageQueued = !this.messageQueueService.isEmpty()
-		// Keep queued user messages intact during command_output asks. Those asks
-		// are terminal flow-control, not conversational turns.
-		const shouldDrainQueuedMessageForAsk = type !== "command_output"
+		// Coordinator feedback belongs to the next model turn. It must not grant
+		// tool permissions, answer a future question or undo an explicit Stop.
+		const shouldDrainQueuedMessageForAsk = type !== "command_output" && !this.orchestrationRoot
+		const isMessageQueued = !this.orchestrationRoot && !this.messageQueueService.isEmpty()
 		const isStatusMutable = !partial && isBlocking && !isMessageQueued && approval.decision === "ask"
 
 		// A timed follow-up is still interactive until its answer is actually submitted.
@@ -2445,9 +2446,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const row = this.clineMessages.at(-1)!
 		const system = [
 			"Plan the task using only the supplied context. Return only the requested JSON plan.",
-			"Default to one worker for one outcome. Keep investigation, conditional fixes and their tests in one code task.",
-			"Let that worker choose the next step from evidence. Never assume a suspected bug or pre-plan speculative remedies.",
-			"Split independent deliverables for parallel work. Use dependencies only for necessary handoffs such as a requested independent review.",
+			"Delegate only work ready now. Never pre-plan tasks that depend on an unknown result.",
 			"Each objective must stand alone. Include only relevant symptoms, expected behavior, evidence and user constraints. Workers cannot see the parent conversation.",
 		].join(" ")
 		let raw = ""
@@ -2694,8 +2693,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 			const { response, text, images } = await this.ask(askType) // Calls `postStateToWebview`.
 
-			// A restored coordinator must not enter the ordinary new_task delegation loop.
-			if (this.orchestrationRoot) return await this.continueOrchestration({ response, text, images })
+			// Resume the same native conversation. Interrupted new_task calls are
+			// reconciled with persisted worker reports below before asking the model again.
 
 			let responseText: string | undefined
 			let responseImages: string[] | undefined
@@ -2748,6 +2747,16 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							tool_use_id: block.id,
 							content: "Task was interrupted before this tool call could be completed.",
 						}))
+						if (this.orchestrationRoot) {
+							for (const block of toolUseBlocks) {
+								if (block.name !== "new_task") continue
+								const report = await this.providerRef.deref()?.recoverDelegation(this, block.id)
+								if (this.abort) return
+								if (report)
+									toolResponses.find((response) => response.tool_use_id === block.id)!.content =
+										report
+							}
+						}
 						modifiedApiConversationHistory = [...existingApiConversationHistory] // no changes
 						modifiedOldUserContent = [...toolResponses]
 					} else {
@@ -3324,6 +3333,20 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const shouldAddUserMessage =
 				((currentItem.retryAttempt ?? 0) === 0 && !isEmptyUserContent) || currentItem.userMessageWasRemoved
 			if (shouldAddUserMessage) {
+				if (this.orchestrationRoot) {
+					const pending = this.messageQueueService.messages.length
+					for (let i = 0; i < pending; i++) {
+						const note = this.messageQueueService.dequeueMessage()
+						if (!note) break
+						const blocks = [
+							{ type: "text" as const, text: "<user_message>\n" + note.text + "\n</user_message>" },
+							...formatResponse.imageBlocks(note.images ?? []),
+						]
+						currentUserContent.push(...blocks)
+						finalUserContent.push(...blocks)
+						await this.say("user_feedback", note.text, note.images)
+					}
+				}
 				// Deliver worker guidance once after tool results, outside mention and slash command parsing.
 				for (const note of this.workerNotes.splice(0)) {
 					const block = { type: "text" as const, text: "<user_message>\n" + note + "\n</user_message>" }
@@ -4987,7 +5010,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				modelInfo,
 				includeAllToolsWithRestrictions: supportsAllowedFunctionNames,
 			})
-			allTools = toolsResult.tools
+			allTools = this.orchestrationRoot
+				? toolsResult.tools.map((tool) =>
+						tool.type === "function" && tool.function.name === "new_task" ? coordinatorTaskTool : tool,
+					)
+				: toolsResult.tools
 			allowedFunctionNames = toolsResult.allowedFunctionNames
 		}
 
