@@ -2354,6 +2354,107 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
+	/** One tool-free planner request. Keep the parent chat usable while workers run. */
+	public async requestOrchestrationPlan(goal: string, prompt: string): Promise<string> {
+		if (this._started || this.abort) throw new Error("Expected an unstarted planner")
+		this._started = true
+		await this.addToApiConversationHistory({ role: "user", content: goal })
+		await this.say("text", this.metadata.task ?? goal)
+		this.isInitialized = true
+		const api = this.api
+		const { id: modelId, info } = api.getModel()
+		const provider = this.apiConfiguration.apiProvider
+		const apiProtocol = getApiProtocol(provider && !isRetiredProvider(provider) ? provider : undefined, modelId)
+		const request: ClineApiReqInfo = { apiProtocol, provider, modelId }
+		await this.say("api_req_started", JSON.stringify(request))
+		const row = this.clineMessages.at(-1)!
+		const system = "Plan the task using only the supplied context. Return only the requested JSON plan."
+		let raw = ""
+		let reasoning = ""
+		let input = 0
+		let output = 0
+		let cost: number | undefined
+		this.isStreaming = true
+		try {
+			const stream = api.createMessage(system, [{ role: "user", content: prompt }], {
+				taskId: this.taskId,
+				mode: await this.getTaskMode(),
+				suppressPreviousResponseId: true,
+				store: false,
+			})
+			for await (const chunk of stream) {
+				if (this.abort) throw new Error("Planning canceled")
+				if (chunk.type === "error") throw new Error(chunk.message || chunk.error)
+				if (chunk.type === "text") raw += chunk.text
+				if (chunk.type === "reasoning" && chunk.text) {
+					reasoning += chunk.text
+					await this.say("reasoning", reasoning, undefined, true)
+				}
+				if (chunk.type === "usage") {
+					input += chunk.inputTokens
+					output += chunk.outputTokens
+					if (chunk.cacheReadTokens !== undefined)
+						request.cacheReads = (request.cacheReads ?? 0) + chunk.cacheReadTokens
+					if (chunk.cacheWriteTokens !== undefined)
+						request.cacheWrites = (request.cacheWrites ?? 0) + chunk.cacheWriteTokens
+					if (chunk.totalCost !== undefined) cost = chunk.totalCost
+				}
+			}
+			if (this.abort) throw new Error("Planning canceled")
+			// Some proxies omit usage. Never fail a valid plan because estimation failed.
+			if (!input && !output && !request.cacheReads && !request.cacheWrites) {
+				const estimate = (text: string) => api.countTokens([{ type: "text", text }]).catch(() => 0)
+				input = await estimate(system + "\n" + prompt)
+				output = await estimate(reasoning + raw)
+			}
+			return raw
+		} catch (error) {
+			request.cancelReason = this.abort ? "user_cancelled" : "streaming_failed"
+			request.streamingFailedMessage = error instanceof Error ? error.message : String(error)
+			throw error
+		} finally {
+			this.isStreaming = false
+			if (!this.abort) {
+				const calculate = apiProtocol === "anthropic" ? calculateApiCostAnthropic : calculateApiCostOpenAI
+				const usage = calculate(info, input, output, request.cacheWrites, request.cacheReads)
+				request.tokensIn = usage.totalInputTokens
+				request.tokensOut = usage.totalOutputTokens
+				request.cost = cost ?? usage.totalCost
+				row.text = JSON.stringify(request)
+				if (reasoning) await this.say("reasoning", reasoning, undefined, false)
+				await this.saveClineMessages()
+				await this.updateClineMessage(row)
+			}
+		}
+	}
+
+	/** The planner has no chat loop waiting for feedback. Re-enable the normal parent input. */
+	public async finishOrchestration(type: "completion_result" | "text" | "error", summary: string) {
+		if (this.abort) return
+		await this.overwriteApiConversationHistory([
+			...this.apiConversationHistory,
+			{ role: "assistant", content: summary, ts: Date.now() },
+		])
+		await this.say(type, summary)
+		// Waiting for the user must never hold the scheduler lock.
+		void this.ask(type === "completion_result" ? "resume_completed_task" : "resume_task")
+			.then(async ({ response, text, images }) => {
+				if (this.abort) return
+				if (response === "messageResponse") await this.say("user_feedback", text, images)
+				await this.initiateTaskLoop([
+					{
+						type: "text",
+						text: text ? `<user_message>\n${text}\n</user_message>` : "[TASK RESUMPTION] Resuming task...",
+					},
+					...formatResponse.imageBlocks(images),
+				])
+			})
+			.catch((error) => {
+				if (!this.abort && !(error instanceof AskIgnoredError))
+					console.error("Orchestration follow-up failed", error)
+			})
+	}
+
 	/** The runtime owns the worker loop and observes failures instead of logging and waiting for a timeout. */
 	public async runWorker(): Promise<void> {
 		if (!this.workerPermissions || this._started) throw new Error("Expected an unstarted worker")
