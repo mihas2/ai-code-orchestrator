@@ -27,6 +27,8 @@
 // `delegation-request-count.spec.ts` fixture, since actually resuming a parent
 // Task is out of scope for this guard and is covered elsewhere.
 
+import * as fs from "fs/promises"
+import { readApiMessages, saveApiMessages, saveTaskMessages } from "../../task-persistence"
 import * as os from "os"
 import * as path from "path"
 
@@ -156,7 +158,7 @@ function makeControlledAttemptApiRequest(chunkSequences: ApiStreamChunk[][]) {
 	return { generatorFn: controlled, spy }
 }
 
-function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], worker = false) {
+function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], worker = false, planner = false) {
 	const mockExtensionContext = createMockExtensionContext()
 	const mockOutputChannel = createMockOutputChannel()
 
@@ -193,8 +195,9 @@ function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], wo
 		provider: mockProvider,
 		apiConfiguration: mockApiConfig,
 		task: "child task",
-		parentTask: { taskId: "parent-1", workspacePath: "/mock/workspace/path" } as any,
-		taskId: "child-1",
+		taskMode: planner ? "orchestrator" : undefined,
+		parentTask: planner ? undefined : ({ taskId: "parent-1", workspacePath: "/mock/workspace/path" } as any),
+		taskId: planner ? "planner-1" : "child-1",
 		startTask: false,
 		workerPermissions: worker ? { allowWorkerCommands: false, allowWorkerMcp: false } : undefined,
 	})
@@ -385,5 +388,106 @@ describe("Child delegation - real API request count through the real Task loop (
 		// remain false (a successful delegation is not the same as an abort).
 		expect(child.abort).toBe(false)
 		expect(mockProvider.reopenParentFromDelegation).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("Orchestrator parent conversation", () => {
+	afterEach(() => vi.restoreAllMocks())
+
+	function parent() {
+		const { child: root, mockProvider: provider } = createChildTaskWithControlledApi([], false, true)
+		vi.mocked(root.ask).mockImplementation(() => new Promise(() => {}))
+		return { root, provider }
+	}
+
+	it("streams planner reasoning separately and preserves the goal and result for follow-up", async () => {
+		const { root } = parent()
+		vi.spyOn(root.api, "createMessage").mockImplementation(async function* () {
+			expect(root.apiConversationHistory[0].content).toBe("review")
+			expect(root.clineMessages.at(-1)?.say).toBe("api_req_started")
+			yield { type: "reasoning", text: "Check " }
+			expect(root.clineMessages.at(-1)).toMatchObject({ say: "reasoning", partial: true })
+			yield { type: "reasoning", text: "files" }
+			yield { type: "text", text: '{"version":' }
+			yield { type: "text", text: "1}" }
+			yield { type: "usage", inputTokens: 100, outputTokens: 25, totalCost: 0.02 }
+		})
+		expect(await root.requestOrchestrationPlan("review", "plan")).toBe('{"version":1}')
+		expect(root.clineMessages.at(-1)).toMatchObject({ say: "reasoning", partial: false, text: "Check files" })
+		expect(root.getTokenUsage()).toMatchObject({ contextTokens: 125, totalCost: 0.02 })
+		await root.finishOrchestration("completion_result", "Found filter")
+		expect(root.apiConversationHistory.map((m) => m.content)).toEqual(["review", "Found filter"])
+		expect(root.ask).toHaveBeenCalledWith("resume_completed_task")
+	})
+
+	it("does not accept a late plan after cancellation", async () => {
+		const { root } = parent()
+		vi.spyOn(root.api, "createMessage").mockImplementation(async function* () {
+			root.abort = true
+			yield { type: "text", text: "{}" }
+		})
+		await expect(root.requestOrchestrationPlan("review", "plan")).rejects.toThrow("canceled")
+		expect(root.isStreaming).toBe(false)
+		expect(root.ask).not.toHaveBeenCalled()
+	})
+
+	it("counts tokens locally for a proxy with no usage", async () => {
+		const { root } = parent()
+		vi.spyOn(root.api, "createMessage").mockImplementation(async function* () {
+			yield { type: "text", text: "{}" }
+		})
+		vi.spyOn(root.api, "countTokens").mockResolvedValueOnce(45).mockResolvedValueOnce(3)
+		await root.requestOrchestrationPlan("review", "plan")
+		expect(root.getTokenUsage().contextTokens).toBe(48)
+		expect(root.clineMessages.some((m) => m.say === "reasoning")).toBe(false)
+	})
+
+	it("finishes the API row after a failed stream and accepts a reply", async () => {
+		const { root } = parent()
+		vi.spyOn(root.api, "createMessage").mockImplementation(async function* () {
+			yield { type: "error", error: "provider", message: "offline" }
+		})
+		await expect(root.requestOrchestrationPlan("review", "plan")).rejects.toThrow("offline")
+		expect(root.isStreaming).toBe(false)
+		expect(JSON.parse(root.clineMessages[1].text!)).toMatchObject({ cost: 0, cancelReason: "streaming_failed" })
+		await root.finishOrchestration("error", "offline")
+		expect(root.ask).toHaveBeenCalledWith("resume_task")
+	})
+
+	it.each([false, true])("resumes a legacy parent from disk without an API file (result: %s)", async (completed) => {
+		const { root, provider } = parent()
+		const storage = await fs.mkdtemp(path.join(os.tmpdir(), "planner-history-"))
+		try {
+			const taskId = root.taskId
+			const options = { globalStoragePath: storage, taskId }
+			Object.defineProperty(provider.contextProxy, "globalStorageUri", { value: { fsPath: storage } })
+			Object.assign(root, { globalStoragePath: storage })
+			await saveTaskMessages({
+				...options,
+				messages: [
+					{ ts: 1, type: "say", say: "text", text: "Review filter" },
+					...(completed
+						? [{ ts: 2, type: "say" as const, say: "completion_result" as const, text: "Found" }]
+						: []),
+					{ ts: 3, type: "ask", ask: "resume_task" },
+				],
+			})
+			await provider.restorePlannerHistory(taskId)
+			const history = await readApiMessages(options)
+			expect(history.map((m) => m.content)).toEqual(completed ? ["Review filter", "Found"] : ["Review filter"])
+			vi.mocked(root.ask).mockResolvedValueOnce(
+				completed ? { response: "messageResponse", text: "continue" } : { response: "yesButtonClicked" },
+			)
+			const loop = vi.spyOn(root as any, "initiateTaskLoop").mockResolvedValue(undefined)
+			await (root as any).resumeTaskFromHistory()
+			expect(loop).toHaveBeenCalledTimes(1)
+			if (completed) expect(JSON.stringify(loop.mock.calls[0])).toContain("continue")
+			expect(JSON.stringify([root.apiConversationHistory, loop.mock.calls[0]])).toContain("Review filter")
+			await saveApiMessages({ ...options, messages: [{ role: "user", content: "Existing conversation" }] })
+			await provider.restorePlannerHistory(taskId)
+			expect((await readApiMessages(options))[0].content).toBe("Existing conversation")
+		} finally {
+			await fs.rm(storage, { recursive: true, force: true })
+		}
 	})
 })
