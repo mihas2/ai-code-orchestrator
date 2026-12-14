@@ -727,10 +727,11 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					const root = await provider.createTask(resolved.text, resolved.images, undefined, {
 						taskId: message.taskId,
 						startTask: false,
+						orchestrationRoot: true,
 						initialStatus: "active",
 					})
 					await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
-					await provider.runOrchestrationTurn(root)
+					await root.start()
 					break
 				}
 			}
