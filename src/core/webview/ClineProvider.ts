@@ -86,6 +86,7 @@ import { CustomModesManager } from "../config/CustomModesManager"
 import { Task } from "../task/Task"
 
 import { webviewMessageHandler } from "./webviewMessageHandler"
+import { sanitizeToolUseId } from "../../utils/tool-id"
 import { OrchestrationService } from "../orchestration/service"
 import { GitIntegrationAdapter } from "../orchestration/integrationAdapter"
 import { OrchestrationSynthesisAdapter, ReviewerAdapter } from "../orchestration/reviewerAdapter"
@@ -93,6 +94,8 @@ import { GlobalStateOrchestrationPersistence } from "../orchestration/persistenc
 import { AgentRuntime, describeWorkers } from "../orchestration/agentRuntime"
 import type { OrchestrationNode } from "../orchestration/types"
 import {
+	readyAssignments,
+	batchReport,
 	isReviewOnlyGoal,
 	parseAndValidatePlan,
 	redactPlannerContext,
@@ -1033,6 +1036,20 @@ export class ClineProvider
 					["completed", "failed", "canceled"].includes(snapshot.run.status)
 				) {
 					this.archivedWorkers = describeWorkers(snapshot)
+					if (snapshot.run.toolCallId) {
+						for (const batch of new GlobalStateOrchestrationPersistence(this.context.globalState)
+							.batchesForRoot(historyItem.id)
+							.reverse()) {
+							if (batch.run.runId !== snapshot.run.runId)
+								this.archivedWorkers.nodes.push(
+									...describeWorkers(batch).nodes.map((node) => ({
+										...node,
+										previous: true,
+										id: batch.run.runId + ":" + node.id,
+									})),
+								)
+						}
+					}
 				}
 			} catch (error) {
 				this.log("[Orchestration] Cannot restore subtask details: " + String(error))
@@ -1243,6 +1260,104 @@ export class ClineProvider
 		return true
 	}
 
+	// One ordinary tool result per invocation. No parent stack switch and no
+	// speculative successors. The parent model decides whether another call is needed.
+	public async delegateWorkerBatch(root: Task, jobs: import("../../shared/tools").Delegation[], toolCallId?: string) {
+		if (!root.orchestrationRoot || root.abort || root !== this.getCurrentTask() || !toolCallId)
+			throw new Error("Inactive coordinator or missing tool call id")
+		const service = await this.getOrchestrationService()
+		const modes = [...DEFAULT_MODES, ...(await this.customModesManager.getCustomModes())].map((m) => m.slug)
+		const configured =
+			(await this.contextProxy.getValue("orchestrationSettings")) ??
+			(await import("@ai-code-orchestrator/types")).DEFAULT_ORCHESTRATION_SETTINGS
+		const settings = { ...configured }
+		const previous = new GlobalStateOrchestrationPersistence(this.context.globalState).batchesForRoot(root.taskId)
+		for (const { run } of previous) {
+			if (!["completed", "failed", "canceled"].includes(run.status))
+				throw new Error("Previous delegation still active")
+			const usage = run.budget.used
+			if (settings.maxRunTokens !== undefined)
+				settings.maxRunTokens -=
+					usage.inputTokens + usage.cachedInputTokens + usage.outputTokens + usage.reasoningTokens
+			if (settings.maxRunCost !== undefined) settings.maxRunCost -= usage.cost ?? 0
+		}
+		if (settings.maxRunCost !== undefined && settings.maxRunCost <= 0)
+			throw new Error("Worker cost budget exhausted")
+		const runId = "batch:" + root.taskId + ":" + randomUUID()
+		const nodes = readyAssignments(jobs, modes, runId, settings)
+		if (root.abort || root !== this.getCurrentTask()) throw new Error("Coordinator changed before delegation")
+		const goal = jobs.map((j) => j.mode).join(", ")
+		this.trackOrchestration(root, service, runId)
+		try {
+			await service.start({
+				runId,
+				rootTaskId: root.taskId,
+				toolCallId: sanitizeToolUseId(toolCallId),
+				goal,
+				settings,
+				nodes,
+			})
+			if (root.abort || root !== this.getCurrentTask()) {
+				await service.cancel(runId, root.taskId)
+				return "Canceled"
+			}
+			if (!settings.requirePlanApproval) await service.dispatch(runId)
+			const snapshot = await service.joinBatch(runId, root.taskId)
+			return this.workerToolResult(root, snapshot)
+		} catch (error) {
+			await service.cancel(runId, root.taskId).catch(() => {})
+			throw error
+		} finally {
+			this.untrackOrchestration(root)
+		}
+	}
+
+	private async workerToolResult(root: Task, snapshot: import("../orchestration/types").OrchestrationSnapshot) {
+		const report = batchReport(snapshot)
+		if (
+			snapshot.run.status === "canceled" &&
+			snapshot.run.error?.code === "canceled" &&
+			!root.abort &&
+			root === this.getCurrentTask()
+		) {
+			// Stop all must not immediately provoke another model request.
+			const reply = await root.ask("resume_task")
+			if (reply.response === "messageResponse" && reply.text) {
+				await root.say("user_feedback", reply.text, reply.images)
+				return report + "\nUser clarification: " + reply.text
+			}
+		}
+		return report
+	}
+
+	public async recoverDelegation(root: Task, toolCallId: string) {
+		const latest = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(root.taskId)
+		if (!latest || latest.run.toolCallId !== toolCallId) return undefined
+		if (["completed", "failed", "canceled"].includes(latest.run.status)) return batchReport(latest)
+		const service = await this.getOrchestrationService()
+		const snapshot = await service.getSnapshot(latest.run.runId)
+		if (root.abort || root !== this.getCurrentTask()) return undefined
+		const { runId, activeNodeIds } = snapshot.run
+		if (activeNodeIds.some((id) => !service.getWorkerHandle(runId, id))) {
+			await service.cancel(runId, root.taskId, "Interrupted before resume")
+			return batchReport(snapshot)
+		}
+		this.trackOrchestration(root, service, runId)
+		try {
+			this.agentRuntime?.observe(snapshot)
+			await this.postStateToWebviewWithoutTaskHistory()
+			if (snapshot.run.status === "paused") await service.resume(runId)
+			if (snapshot.pendingApproval === "integration")
+				void this.requestPatchApproval(snapshot, new GitIntegrationAdapter(this.cwd)).catch((error) =>
+					this.log(String(error)),
+				)
+			else if (!snapshot.pendingApproval) await service.dispatch(runId)
+			return batchReport(await service.joinBatch(runId, root.taskId))
+		} finally {
+			this.untrackOrchestration(root)
+		}
+	}
+
 	public async runOrchestrationTurn(root: Task, continuation?: { text?: string; images?: string[] }) {
 		if (root.abort || root !== this.getCurrentTask() || this.planningRoots.has(root)) return
 		this.planningRoots.add(root)
@@ -1325,7 +1440,9 @@ export class ClineProvider
 			const reason = redactPlannerContext(error instanceof Error ? error.message : String(error), 1000)
 			this.log("[Orchestration planner] Retrying rejected plan: " + reason)
 			const retry = await task.streamOrchestrationPlan(
-				prompt + "\nYour previous plan failed validation. Generate a corrected full JSON plan. Errors: " + reason,
+				prompt +
+					"\nYour previous plan failed validation. Generate a corrected full JSON plan. Errors: " +
+					reason,
 				continuation ? continuation.images : task.metadata.images,
 			)
 			nodes = validate(retry)
@@ -1566,6 +1683,18 @@ export class ClineProvider
 					const root = this.getCurrentTask()
 					if (root && !root.abort && root.taskId === snapshot?.run.rootTaskId) {
 						executor.observe(snapshot)
+						if (snapshot.run.toolCallId) {
+							// The pending new_task call owns the result and the parent conversation.
+							if (
+								(event.type === "nodeReport" || event.type === "conflictDetected") &&
+								snapshot.pendingApproval === "integration"
+							) {
+								void this.requestPatchApproval(snapshot, integration).catch((error) =>
+									this.log(String(error)),
+								)
+							}
+							return
+						}
 						if (snapshot.run.status === "canceled") {
 							if (event.runId === this.replacingRunId) return
 							const summary = snapshot.nodes
@@ -3309,7 +3438,10 @@ export class ClineProvider
 		text?: string,
 		images?: string[],
 		parentTask?: Task,
-		options: CreateTaskOptions & { workerPermissions?: Task["workerPermissions"] } = {},
+		options: CreateTaskOptions & {
+			workerPermissions?: Task["workerPermissions"]
+			orchestrationRoot?: boolean
+		} = {},
 		configuration: AiCodeOrchestratorSettings = {},
 		explicitRole?: string,
 	): Promise<Task> {
@@ -3409,6 +3541,8 @@ export class ClineProvider
 			// its initial state update, so state.currentTaskId is available ASAP.
 			startTask: false,
 			taskMode,
+			orchestrationRoot:
+				!parentTask && taskMode === (state.orchestrationSettings?.orchestratorModeSlug ?? "orchestrator"),
 			isRoleSpecificConfig,
 			...options,
 		})
