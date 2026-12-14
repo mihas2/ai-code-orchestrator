@@ -1605,7 +1605,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const isStatusMutable = !partial && isBlocking && !isMessageQueued && approval.decision === "ask"
 
 		// A timed follow-up is still interactive until its answer is actually submitted.
-		if (isStatusMutable || (isBlocking && !isMessageQueued && type === "followup" && approval.decision === "timeout"))
+		if (
+			isStatusMutable ||
+			(isBlocking && !isMessageQueued && type === "followup" && approval.decision === "timeout")
+		)
 			this.onWorkerAsk?.()
 
 		if (isStatusMutable) {
@@ -2056,6 +2059,52 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
+	// Never use the normal chat queue here: queued chat messages can approve a pending tool.
+	private readonly workerNotes: string[] = []
+	private workerCondense?: "queued" | "running"
+
+	get workerContext() {
+		if (!this.workerPermissions) return undefined
+		const { id, info } = this.api.getModel()
+		return {
+			tokens: this.getTokenUsage().contextTokens ?? 0,
+			window: info.contextWindow,
+			maxOutput: getModelMaxOutputTokens({ modelId: id, model: info, settings: this.apiConfiguration }),
+			condense: this.workerCondense,
+			queued: this.workerNotes.length,
+		}
+	}
+
+	get hasWorkerNotes() {
+		return this.workerNotes.length > 0
+	}
+
+	queueWorkerAction(action: "note" | "condense", text?: string) {
+		if (!this.workerPermissions || this.abort || this.completionStatus !== TaskCompletionStatus.RUNNING)
+			return false
+		if (action === "condense") {
+			if (this.workerCondense) return false
+			this.workerCondense = "queued"
+		} else if (action === "note" && text?.trim()) {
+			this.workerNotes.push(text.trim())
+		} else return false
+		return true
+	}
+
+	private async condenseWorkerAtBoundary() {
+		if (this.workerCondense !== "queued" || this.abort) return
+		this.workerCondense = "running"
+		try {
+			await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+			await this.condenseContext()
+		} catch (error) {
+			if (!this.abort) await this.say("condense_context_error", String(error))
+		} finally {
+			this.workerCondense = undefined
+			if (!this.abort) await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+		}
+	}
+
 	public async condenseContext(): Promise<void> {
 		// CRITICAL: Flush any pending tool results before condensing
 		// to ensure tool_use/tool_result pairs are complete in history
@@ -2140,6 +2189,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			)
 			return
 		}
+		if (this.abort) return
 		await this.overwriteApiConversationHistory(messages)
 
 		const contextCondense: ContextCondense = {
@@ -2393,7 +2443,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const request: ClineApiReqInfo = { apiProtocol, provider, modelId }
 		await this.say("api_req_started", JSON.stringify(request))
 		const row = this.clineMessages.at(-1)!
-		const system = "Plan the task using only the supplied context. Return only the requested JSON plan."
+		const system = [
+			"Plan the task using only the supplied context. Return only the requested JSON plan.",
+			"Default to one worker for one outcome. Keep investigation, conditional fixes and their tests in one code task.",
+			"Let that worker choose the next step from evidence. Never assume a suspected bug or pre-plan speculative remedies.",
+			"Split independent deliverables for parallel work. Use dependencies only for necessary handoffs such as a requested independent review.",
+			"Each objective must stand alone. Include only relevant symptoms, expected behavior, evidence and user constraints. Workers cannot see the parent conversation.",
+		].join(" ")
 		let raw = ""
 		let reasoning = ""
 		let input = 0
@@ -3268,6 +3324,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const shouldAddUserMessage =
 				((currentItem.retryAttempt ?? 0) === 0 && !isEmptyUserContent) || currentItem.userMessageWasRemoved
 			if (shouldAddUserMessage) {
+				// Deliver worker guidance once after tool results, outside mention and slash command parsing.
+				for (const note of this.workerNotes.splice(0)) {
+					const block = { type: "text" as const, text: "<user_message>\n" + note + "\n</user_message>" }
+					currentUserContent.push(block)
+					finalUserContent.push(block)
+					await this.say("user_feedback", note)
+				}
 				await this.addToApiConversationHistory({ role: "user", content: finalUserContent })
 			}
 
@@ -3406,6 +3469,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				}
 
 				await this.diffViewProvider.reset()
+
+				// The previous tool results are now in history and the streaming buffers are empty.
+				if (this.workerCondense) await this.condenseWorkerAtBoundary()
 
 				// Cache model info once per API request to avoid repeated calls during streaming
 				// This is especially important for tools and background usage collection
