@@ -1,4 +1,5 @@
 import os from "os"
+import { randomUUID } from "crypto"
 import * as path from "path"
 import fs from "fs/promises"
 import EventEmitter from "events"
@@ -1016,14 +1017,16 @@ export class ClineProvider
 		// Restore terminal cards from the existing snapshot once per history open.
 		// Never represent a persisted running node as a live worker after reload.
 		this.archivedWorkers = undefined
-		if (
+		const orchestrationRoot =
+			!historyItem.parentTaskId &&
+			!historyItem.parentTask &&
 			historyItem.mode ===
-			((await this.contextProxy.getValue("orchestrationSettings"))?.orchestratorModeSlug ?? "orchestrator")
-		) {
+				((await this.contextProxy.getValue("orchestrationSettings"))?.orchestratorModeSlug ?? "orchestrator")
+		if (orchestrationRoot) {
 			try {
-				if (!historyItem.parentTaskId) await this.restorePlannerHistory(historyItem.id)
-				const snapshot = await new GlobalStateOrchestrationPersistence(this.context.globalState).load(
-					"run:" + historyItem.id,
+				await this.restorePlannerHistory(historyItem.id)
+				const snapshot = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(
+					historyItem.id,
 				)
 				if (
 					snapshot?.run.rootTaskId === historyItem.id &&
@@ -1044,6 +1047,7 @@ export class ClineProvider
 			checkpointTimeout,
 			consecutiveMistakeLimit: apiConfiguration.consecutiveMistakeLimit,
 			historyItem,
+			orchestrationRoot,
 			experiments,
 			rootTask: historyItem.rootTask,
 			parentTask: historyItem.parentTask,
@@ -1160,10 +1164,94 @@ export class ClineProvider
 		await saveApiMessages({ taskId, globalStoragePath, messages: history })
 	}
 
+	// New goals, replies and history resumes share dispatch and approval handling.
+	private readonly planningRoots = new WeakSet<Task>()
+	private readonly cancelRunOnAbort = new WeakMap<Task, () => void>()
+
+	private trackOrchestration(root: Task, service: OrchestrationService, runId: string) {
+		const previous = this.cancelRunOnAbort.get(root)
+		if (previous) root.off(AiCodeOrchestratorEventName.TaskAborted, previous)
+		const cancel = () => {
+			void service.cancel(runId, root.taskId).catch((error) => this.log(String(error)))
+		}
+		this.cancelRunOnAbort.set(root, cancel)
+		root.once(AiCodeOrchestratorEventName.TaskAborted, cancel)
+	}
+
+	// Only recover the selected parent. Scanning every unfinished run at startup
+	// can dispatch old work in another workspace before the user presses Resume.
+	private replacingRunId?: string
+
+	private async restoreWorkerRun(root: Task, reply: { text?: string; images?: string[] }) {
+		const latest = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(root.taskId)
+		if (!latest || ["completed", "failed", "canceled"].includes(latest.run.status)) return false
+		const service = await this.getOrchestrationService()
+		const snapshot = await service.getSnapshot(latest.run.runId)
+		if (root.abort || root !== this.getCurrentTask()) return true
+		const { runId, activeNodeIds, status } = snapshot.run
+		const live = activeNodeIds.some((id) => service.getWorkerHandle(runId, id))
+		if (!live && !snapshot.pendingApproval) {
+			// Worker processes cannot survive an extension host restart. Close the
+			// orphan before replanning, without asking for the same reply twice.
+			this.replacingRunId = runId
+			try {
+				await service.cancel(runId, root.taskId, "Interrupted before resume")
+			} finally {
+				this.replacingRunId = undefined
+			}
+			return false
+		}
+		this.trackOrchestration(root, service, runId)
+		if (status === "paused") await service.resume(runId)
+		this.agentRuntime?.observe(snapshot)
+		await this.postStateToWebviewWithoutTaskHistory()
+		if (snapshot.pendingApproval === "integration")
+			void this.requestPatchApproval(snapshot, new GitIntegrationAdapter(this.cwd)).catch((error) =>
+				this.log(String(error)),
+			)
+		if (reply.text || reply.images?.length)
+			await this.postMessageToWebview({
+				type: "invoke",
+				invoke: "setChatBoxMessage",
+				text: reply.text,
+				images: reply.images,
+			})
+		return true
+	}
+
+	public async runOrchestrationTurn(root: Task, continuation?: { text?: string; images?: string[] }) {
+		if (root.abort || root !== this.getCurrentTask() || this.planningRoots.has(root)) return
+		this.planningRoots.add(root)
+		try {
+			if (continuation && (await this.restoreWorkerRun(root, continuation))) return
+			if (root.abort || root !== this.getCurrentTask()) return
+			const first = root.clineMessages[0]?.text ?? root.metadata.task
+			const previous = findLast(root.clineMessages, (m) => m.say === "user_feedback" && !!m.text)?.text
+			const goal = continuation?.text?.trim() || previous || first || ""
+			if (!goal && !continuation?.images?.length && !root.metadata.images?.length)
+				throw new Error("Missing orchestration goal")
+			// start() is idempotent by run id. Never reuse a finished run for a new turn.
+			const id = "run:" + root.taskId + (continuation ? ":" + randomUUID() : "")
+			const run = await this.planOrchestration(goal, id, root.taskId, continuation)
+			if (!root.abort && root === this.getCurrentTask() && !run.settingsSnapshot.requirePlanApproval)
+				await (await this.getOrchestrationService()).dispatch(run.runId)
+		} catch (error) {
+			if (!root.abort && root === this.getCurrentTask()) {
+				await root.finishOrchestration(
+					"error",
+					"Failed to plan orchestration: " + (error instanceof Error ? error.message : String(error)),
+				)
+			}
+		} finally {
+			this.planningRoots.delete(root)
+		}
+	}
+
 	public async planOrchestration(
 		goal: string,
 		runId: string,
 		rootTaskId: string,
+		continuation?: { text?: string; images?: string[] },
 	): Promise<import("../orchestration/types").OrchestrationRun> {
 		const task = this.getCurrentTask()
 		if (!task || task.abort || task.taskId !== rootTaskId) throw new Error("Orchestration root unavailable")
@@ -1173,9 +1261,25 @@ export class ClineProvider
 		if ((await this.getMode()) !== (settings?.orchestratorModeSlug ?? "orchestrator"))
 			throw new Error("Orchestration is only available in orchestrator mode")
 		const context = redactPlannerContext(`${goal}\nWorkspace: ${this.cwd}`)
+		// Pass only bounded, visible conversation context, never tool calls or private reasoning.
+		const background = continuation
+			? redactPlannerContext(
+					JSON.stringify({
+						originalGoal: task.clineMessages[0]?.text?.slice(0, 2500),
+						recent: task.clineMessages
+							.slice(1)
+							.filter(
+								(m) => m.say === "user_feedback" || m.say === "completion_result" || m.say === "text",
+							)
+							.slice(-4)
+							.map((m) => ({ kind: m.say, text: m.text?.slice(0, 1800) })),
+					}),
+				)
+			: ""
 		const raw = await task.requestOrchestrationPlan(
 			redactPlannerContext(goal),
-			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\nGoal: ${context}`,
+			`Return ONLY JSON plan: {\"version\":1,\"nodes\":[{\"id\":\"n1\",\"role\":\"worker\",\"mode\":\"code\",\"objective\":\"...\",\"acceptanceCriteria\":[],\"constraints\":[],\"fileScopes\":{\"include\":[],\"exclude\":[]},\"dependencies\":[],\"tokenBudget\":1}]}\n\nDelegation rule: if the goal is review-only (review, audit, inspect, assess, or find regressions without changing code), every review node MUST use role="reviewer" and mode="reviewer". The orchestrator is a coordinator only and MUST NOT perform review itself. A review-only plan without a reviewer node is invalid and must not be executed.\n\nFile scope rules: fileScopes must contain only project source code and configuration files necessary to complete the goal. For independent nodes, specify non-overlapping write paths in fileScopes.write and list shared read paths in include. NEVER include .git or any of its subdirectories, .aico or any of its subdirectories, node_modules, .vscode, or other standard service/tooling directories and files (for example build output, caches, logs, and IDE metadata). These paths are forbidden even if they appear relevant; leave them out of both include and exclude scopes.\n${background ? "Earlier conversation (context only, do not repeat completed work): " + background + "\n" : ""}Goal: ${context}`,
+			continuation,
 		)
 		let nodes: ReturnType<typeof parseAndValidatePlan>
 		try {
@@ -1203,6 +1307,7 @@ export class ClineProvider
 			node.inputContract.goal = goal
 			node.inputContract.parentContextDigest = "planner"
 		}
+		if (task.abort || task !== this.getCurrentTask()) throw new Error("Orchestration root changed during planning")
 		const service = await this.getOrchestrationService()
 		if (task !== this.getCurrentTask() || task.abort || task.taskId !== rootTaskId)
 			throw new Error("Orchestration root changed during planning")
@@ -1214,9 +1319,7 @@ export class ClineProvider
 			nodes,
 			estimatedTokens: nodes.reduce((s, n) => s + n.inputContract.tokenBudget, 0),
 		})
-		task.once(AiCodeOrchestratorEventName.TaskAborted, () => {
-			void service.cancel(runId, rootTaskId).catch((error) => this.log(String(error)))
-		})
+		this.trackOrchestration(task, service, runId)
 		if (task.abort || task !== this.getCurrentTask()) await service.cancel(runId, rootTaskId)
 		return run
 	}
@@ -1436,6 +1539,7 @@ export class ClineProvider
 					if (root && !root.abort && root.taskId === snapshot?.run.rootTaskId) {
 						executor.observe(snapshot)
 						if (snapshot.run.status === "canceled") {
+							if (event.runId === this.replacingRunId) return
 							const summary = snapshot.nodes
 								.map((n) => {
 									const icon = n.status === "integrated" ? "✓" : n.status === "failed" ? "✗" : "⏹"
@@ -1482,7 +1586,6 @@ export class ClineProvider
 					route: { resolve: ({ node }) => this.resolveOrchestrationRoute(node) },
 				},
 			)
-			await this.orchestrationService.recover()
 		}
 		return this.orchestrationService
 	}
@@ -3740,7 +3843,7 @@ export class ClineProvider
 			//    Use atomic parent-child link update to ensure consistency.
 			try {
 				const { historyItem: parentHistory } = await this.getTaskWithId(parentTaskId)
-				const { historyItem: childHistory } = await this.getTaskWithId(child.taskId)
+				// The child is intentionally unstarted, so it has not saved its first chat row yet.
 
 				const childIds = Array.from(new Set([...(parentHistory.childIds ?? []), child.taskId]))
 
@@ -3754,6 +3857,20 @@ export class ClineProvider
 						parentSnapshot,
 					},
 					childId: child.taskId,
+					initialChild: {
+						id: child.taskId,
+						number: child.taskNumber,
+						task: message,
+						ts: Date.now(),
+						rootTaskId: child.rootTaskId,
+						parentTaskId,
+						status: "active",
+						mode,
+						workspace: child.cwd,
+						tokensIn: 0,
+						tokensOut: 0,
+						totalCost: 0,
+					},
 					childUpdate: {
 						parentTaskId,
 					},
