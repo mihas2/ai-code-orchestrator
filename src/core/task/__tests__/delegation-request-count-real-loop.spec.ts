@@ -28,7 +28,7 @@
 // Task is out of scope for this guard and is covered elsewhere.
 
 import * as fs from "fs/promises"
-import { readApiMessages, saveApiMessages, saveTaskMessages } from "../../task-persistence"
+import { TaskHistoryStore, readApiMessages, saveApiMessages, saveTaskMessages } from "../../task-persistence"
 import * as os from "os"
 import * as path from "path"
 
@@ -37,6 +37,8 @@ import * as vscode from "vscode"
 import type { GlobalState, ProviderSettings } from "@ai-code-orchestrator/types"
 
 import { Task } from "../Task"
+import { OrchestrationService } from "../../orchestration/service"
+import { GlobalStateOrchestrationPersistence } from "../../orchestration/persistence"
 import { extractResultContract } from "../../orchestration/resultContract"
 import { ClineProvider } from "../../webview/ClineProvider"
 import { ContextProxy } from "../../config/ContextProxy"
@@ -196,6 +198,7 @@ function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], wo
 		apiConfiguration: mockApiConfig,
 		task: "child task",
 		taskMode: planner ? "orchestrator" : undefined,
+		orchestrationRoot: planner,
 		parentTask: planner ? undefined : ({ taskId: "parent-1", workspacePath: "/mock/workspace/path" } as any),
 		taskId: planner ? "planner-1" : "child-1",
 		startTask: false,
@@ -397,8 +400,170 @@ describe("Orchestrator parent conversation", () => {
 	function parent() {
 		const { child: root, mockProvider: provider } = createChildTaskWithControlledApi([], false, true)
 		vi.mocked(root.ask).mockImplementation(() => new Promise(() => {}))
-		return { root, provider }
+		provider.clineStack = [root]
+		provider.getMode = vi.fn(async () => "orchestrator")
+		provider.customModesManager = { getCustomModes: async () => [] }
+		const service = {
+			start: vi.fn(async ({ runId, settings }) => ({ runId, settingsSnapshot: settings })),
+			dispatch: vi.fn(),
+			cancel: vi.fn(),
+		}
+		provider.getOrchestrationService = async () => service
+		return { root, provider, service }
 	}
+
+	function plan(root: Task) {
+		const nodes = ["domain", "storage"].map((id) => ({
+			id,
+			role: "reviewer",
+			mode: "reviewer",
+			objective: "Check " + id,
+			acceptanceCriteria: [],
+			constraints: [],
+			fileScopes: { include: ["."], exclude: [] },
+			dependencies: [],
+			tokenBudget: 500,
+		}))
+		return vi.spyOn(root.api, "createMessage").mockImplementation(async function* () {
+			yield { type: "text", text: JSON.stringify({ version: 1, nodes }) }
+			yield { type: "usage", inputTokens: 9, outputTokens: 20 }
+		})
+	}
+
+	it("links the unstarted child when only its parent has history on disk", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delegate-history-"))
+		const store = new TaskHistoryStore(dir)
+		try {
+			const { root, provider } = parent()
+			await store.initialize()
+			await store.upsert({
+				id: root.taskId,
+				number: 1,
+				task: "Parent",
+				ts: Date.now(),
+				tokensIn: 0,
+				tokensOut: 0,
+				totalCost: 0,
+			})
+			provider.taskHistoryStore = store
+			provider.getTaskWithId = async (id: string) => {
+				const historyItem = store.get(id)
+				if (!historyItem) throw new Error("Task not found")
+				return { historyItem }
+			}
+			vi.spyOn(root, "flushPendingToolResultsToHistory").mockResolvedValue(true)
+			provider.handleModeSwitch = vi.fn()
+			const child = new Task({
+				provider,
+				apiConfiguration: root.apiConfiguration,
+				task: "work",
+				taskId: "child",
+				parentTask: root,
+				startTask: false,
+			})
+			provider.clineStack = [root]
+			provider.createTask = vi.fn(async () => child)
+			vi.spyOn(child, "start").mockImplementation(async () => {
+				expect(store.get(root.taskId)?.awaitingChildId).toBe("child")
+				expect(store.get("child")).toMatchObject({
+					parentTaskId: root.taskId,
+					mode: "code",
+					task: "work",
+					status: "active",
+				})
+			})
+			await provider.delegateParentAndOpenChild({
+				parentTaskId: root.taskId,
+				message: "work",
+				mode: "code",
+				initialTodos: [],
+			})
+			expect(child.start).toHaveBeenCalledOnce()
+		} finally {
+			store.dispose()
+			await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 })
+		}
+	})
+
+	it("dispatches both independent reviewers after Stop and reuses an active batch on resume", async () => {
+		const { root, provider } = parent()
+		const api = plan(root)
+		const data = new Map<string, unknown>()
+		provider.context.globalState.get = (key: string) => data.get(key)
+		provider.context.globalState.update = async (key: string, value: unknown) => {
+			data.set(key, value)
+		}
+		const persistence = new GlobalStateOrchestrationPersistence(provider.context.globalState)
+		const service = new OrchestrationService(persistence, {
+			maxParallel: 2,
+			writeScopes: () => [],
+			start: async ({ node }) => ({ taskId: node.nodeId, cancel: async () => {} }),
+		})
+		provider.getOrchestrationService = async () => service
+		try {
+			await provider.runOrchestrationTurn(root)
+			const first = "run:" + root.taskId
+			await service.cancel(first, root.taskId)
+			await provider.runOrchestrationTurn(root, { text: "Review changes" })
+			const second = persistence.latestForRoot(root.taskId)!.run
+			expect(second.runId).not.toBe(first)
+			expect(second.activeNodeIds).toEqual(["domain", "storage"])
+			expect(service.getWorkerHandle(second.runId, "domain")).toBeDefined()
+			expect(service.getWorkerHandle(second.runId, "storage")).toBeDefined()
+			await provider.runOrchestrationTurn(root, {})
+			expect(api).toHaveBeenCalledTimes(2)
+			expect(provider.getCurrentTask()).toBe(root)
+			expect((await service.getSnapshot(first)).run.status).toBe("canceled")
+			// A fresh service has persisted nodes but no live handles.
+			const restarted = new OrchestrationService(persistence, {
+				maxParallel: 2,
+				writeScopes: () => [],
+				start: async ({ node }) => ({ taskId: node.nodeId, cancel: async () => {} }),
+			})
+			provider.getOrchestrationService = async () => restarted
+			await provider.runOrchestrationTurn(root, {})
+			expect((await restarted.getSnapshot(second.runId)).run.status).toBe("canceled")
+			const replacement = persistence.latestForRoot(root.taskId)!.run
+			expect(replacement.runId).not.toBe(second.runId)
+			expect(replacement.activeNodeIds).toHaveLength(2)
+			await restarted.cancel(replacement.runId, root.taskId)
+			await service.cancel(second.runId, root.taskId)
+		} finally {
+			for (const { run } of await persistence.scanRecoverable()) await service.cancel(run.runId, root.taskId)
+		}
+	})
+
+	it("starts a separate worker run on a live reply, without opening a delegated child", async () => {
+		const { root, provider, service } = parent()
+		const api = plan(root)
+		const legacy = vi.spyOn(provider, "delegateParentAndOpenChild")
+		const loop = vi.spyOn(root as any, "initiateTaskLoop").mockResolvedValue(undefined)
+		await provider.runOrchestrationTurn(root)
+		expect(service.start).toHaveBeenCalledTimes(1)
+		vi.mocked(root.ask).mockResolvedValueOnce({ response: "messageResponse", text: "Review the next change" })
+		await root.finishOrchestration("completion_result", "Found a filter")
+		await vi.waitFor(() => expect(service.dispatch).toHaveBeenCalledTimes(2))
+		expect(service.dispatch.mock.calls[0][0]).not.toBe(service.dispatch.mock.calls[1][0])
+		expect(JSON.stringify(api.mock.calls[1])).toContain("Found a filter")
+		expect(JSON.stringify(api.mock.calls[1])).toContain("Review the next change")
+		expect(root.clineMessages.filter((m) => m.say === "user_feedback")).toHaveLength(1)
+		expect(root.clineMessages.filter((m) => m.say === "text")).toHaveLength(1)
+		expect(loop).not.toHaveBeenCalled()
+		expect(legacy).not.toHaveBeenCalled()
+		expect(provider.getCurrentTask()).toBe(root)
+	})
+
+	it("keeps plan approval and ignores replies from a replaced parent", async () => {
+		const { root, provider, service } = parent()
+		const api = plan(root)
+		provider.contextProxy.getValue = () => ({ orchestratorModeSlug: "orchestrator", requirePlanApproval: true })
+		await provider.runOrchestrationTurn(root, { text: "Review changes" })
+		expect(service.start).toHaveBeenCalledTimes(1)
+		expect(service.dispatch).not.toHaveBeenCalled()
+		provider.clineStack = []
+		await provider.runOrchestrationTurn(root, { text: "Stale" })
+		expect(api).toHaveBeenCalledTimes(1)
+	})
 
 	it("streams planner reasoning separately and preserves the goal and result for follow-up", async () => {
 		const { root } = parent()
@@ -455,7 +620,8 @@ describe("Orchestrator parent conversation", () => {
 	})
 
 	it.each([false, true])("resumes a legacy parent from disk without an API file (result: %s)", async (completed) => {
-		const { root, provider } = parent()
+		const { root, provider, service } = parent()
+		const api = plan(root)
 		const storage = await fs.mkdtemp(path.join(os.tmpdir(), "planner-history-"))
 		try {
 			const taskId = root.taskId
@@ -480,9 +646,21 @@ describe("Orchestrator parent conversation", () => {
 			)
 			const loop = vi.spyOn(root as any, "initiateTaskLoop").mockResolvedValue(undefined)
 			await (root as any).resumeTaskFromHistory()
-			expect(loop).toHaveBeenCalledTimes(1)
-			if (completed) expect(JSON.stringify(loop.mock.calls[0])).toContain("continue")
-			expect(JSON.stringify([root.apiConversationHistory, loop.mock.calls[0]])).toContain("Review filter")
+			expect(loop).not.toHaveBeenCalled()
+			expect(service.start).toHaveBeenCalledWith(
+				expect.objectContaining({
+					rootTaskId: taskId,
+					goal: completed ? "continue" : "Review filter",
+					nodes: [
+						expect.objectContaining({ nodeId: "domain", dependsOn: [] }),
+						expect.objectContaining({ nodeId: "storage", dependsOn: [] }),
+					],
+				}),
+			)
+			expect(service.dispatch).toHaveBeenCalledTimes(1)
+			expect(JSON.stringify(api.mock.calls[0])).toContain("Review filter")
+			if (completed) expect(JSON.stringify(api.mock.calls[0])).toContain("Found")
+			expect(root.apiConversationHistory[0].content).toBe("Review filter")
 			await saveApiMessages({ ...options, messages: [{ role: "user", content: "Existing conversation" }] })
 			await provider.restorePlannerHistory(taskId)
 			expect((await readApiMessages(options))[0].content).toBe("Existing conversation")
