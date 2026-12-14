@@ -1604,8 +1604,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		const shouldDrainQueuedMessageForAsk = type !== "command_output"
 		const isStatusMutable = !partial && isBlocking && !isMessageQueued && approval.decision === "ask"
 
-		if (isStatusMutable) {
+		// A timed follow-up is still interactive until its answer is actually submitted.
+		if (isStatusMutable || (isBlocking && !isMessageQueued && type === "followup" && approval.decision === "timeout"))
 			this.onWorkerAsk?.()
+
+		if (isStatusMutable) {
 			const statusMutationTimeout = 2_000
 
 			if (isInteractiveAsk(type)) {
