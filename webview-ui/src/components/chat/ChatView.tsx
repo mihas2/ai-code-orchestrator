@@ -768,9 +768,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	 */
 	const handleSendMessage = useCallback(
 		(text: string, images: string[]) => {
-			// A coordinator has no model loop to consume queued chat messages.
-			// Keep drafts intact until the group stops. Replies belong to its cards.
-			if (runningGroup) return
 			text = text.trim()
 
 			if (text || images.length > 0) {
@@ -787,6 +784,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				// - Queue has items (preserve message order during drain)
 				// - Command is running (command_output) - user's message should be queued for AI, not sent to terminal
 				if (
+					runningGroup ||
 					sendingDisabled ||
 					isStreaming ||
 					messageQueue.length > 0 ||
@@ -808,7 +806,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				// Mark that user has responded - this prevents any pending auto-approvals.
 				userRespondedRef.current = true
 
-				if (messagesRef.current.length === 0 || (workers && !clineAskRef.current)) {
+				if (messagesRef.current.length === 0) {
 					vscode.postMessage({ type: "newTask", text, images })
 				} else if (clineAskRef.current) {
 					if (clineAskRef.current === "followup") {
@@ -855,7 +853,6 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		},
 		[
 			handleChatReset,
-			workers,
 			runningGroup,
 			markFollowUpAsAnswered,
 			sendingDisabled,
@@ -2231,7 +2228,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 								})
 						: handleStopTask
 				}
-				onEnqueueMessage={runningGroup ? undefined : handleEnqueueCurrentMessage}
+				onEnqueueMessage={handleEnqueueCurrentMessage}
 			/>
 
 			{isProfileDisabled && (
