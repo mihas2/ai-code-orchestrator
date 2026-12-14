@@ -41,6 +41,29 @@ describe("ResultContract extraction", () => {
 		expect(extract("Review\n" + JSON.stringify(report)).result).toEqual(report)
 	})
 
+	it("keeps all three findings but drops extra model metadata before returning them to the parent", () => {
+		const findings = ["one", "two", "three"].map((id) => ({ ...finding, id }))
+		const report = {
+			...valid,
+			findings: findings.map((item) => ({
+				...item,
+				confidence: 0.9,
+				category: "logic",
+				nodeId: "untrusted",
+				metadata: { source: "review" },
+			})),
+		}
+		expect(extract(JSON.stringify(report)).result).toEqual({ ...valid, findings })
+	})
+
+	it("still validates known finding fields and rejects unexpected report and test fields", () => {
+		const findings = [{ ...finding, severity: "unknown", confidence: 1 }]
+		expect(() => extract(JSON.stringify({ ...valid, findings }))).toThrow("findings[0].severity")
+		expect(() => extract(JSON.stringify({ ...valid, extra: true }))).toThrow("report: unexpected fields")
+		const tests = [{ ...valid.tests[0], extra: true }]
+		expect(() => extract(JSON.stringify({ ...valid, tests }))).toThrow("tests[0]: unexpected fields")
+	})
+
 	it("reports the actual invalid field instead of replacing it with the last finding's schema error", () => {
 		const report = { ...valid, findings: [{ ...finding, line: "12" }, finding] }
 		expect(() => extract(JSON.stringify(report))).toThrow(/findings\[0\]\.line/)
