@@ -5,7 +5,10 @@ import { validateDag } from "./dag"
 const scope = z
 	.object({
 		include: z.array(z.string()),
-		exclude: z.array(z.string()),
+		exclude: z.preprocess(
+			(value) => (value == null || value === "" ? [] : typeof value === "string" ? [value] : value),
+			z.array(z.string()),
+		),
 		write: z.array(z.string()).optional(),
 		allowOverlapWith: z.array(z.string()).optional(),
 	})
