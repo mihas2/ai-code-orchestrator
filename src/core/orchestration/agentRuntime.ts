@@ -9,7 +9,7 @@ import {
 import { Task } from "../task/Task"
 import type { ClineProvider } from "../webview/ClineProvider"
 import { GitWorkerWorkspaceRegistry } from "./workerIsolation"
-import { extractResultContract, RESULT_CONTRACT_INSTRUCTION } from "./resultContract"
+import { extractResultContract, redactResultSecrets, RESULT_CONTRACT_INSTRUCTION } from "./resultContract"
 import type {
 	ChildEvent,
 	ExecutionHandle,
@@ -28,24 +28,51 @@ type Slot = {
 	view: ClineProvider
 }
 
-// Only retain short previews, never the task prompt, reasoning, API payloads or tool outputs.
-function recentActivity(task: Task, skipTs?: number) {
-	return task.clineMessages
-		.slice(Math.max(1, task.clineMessages.length - 24))
-		.filter(
-			(m) =>
-				m.text &&
-				(m.type === "ask" ? m.ts !== skipTs : ["text", "error", "tool", "command"].includes(m.say ?? "")),
-		)
-		.slice(-6)
-		.map((m) => m.text!.slice(0, 500))
+type Activity = WorkerOverview["nodes"][number]["activity"]
+const visibleKinds = new Set([
+	"text",
+	"error",
+	"reasoning",
+	"tool",
+	"command",
+	"command_output",
+	"user_feedback",
+	"followup",
+	"use_mcp_server",
+])
+
+// Send only recent display rows. The initial prompt, API traffic and raw completion contract stay local.
+function recentActivity(task: Task, skipTs?: number): Activity {
+	const rows: Activity = []
+	let remaining = 24000
+	const start = Math.max(1, task.clineMessages.length - 100)
+	for (let i = task.clineMessages.length - 1; i >= start && rows.length < 20 && remaining > 0; i--) {
+		const message = task.clineMessages[i]
+		const kind = message.type === "ask" ? message.ask : message.say
+		if (!kind || !visibleKinds.has(kind) || !message.text || message.ts === skipTs) continue
+		if (message.partial && message.type === "ask") continue
+		const limit = Math.min(remaining, 6000)
+		let text = message.text
+		if (kind === "tool" && text.length > limit) {
+			try {
+				const { tool, path, diffStats } = JSON.parse(text)
+				text = JSON.stringify({ tool, path, diffStats })
+			} catch {
+				continue
+			}
+		}
+		if (text.length > limit) text = text.slice(0, limit) + "…"
+		rows.push({ ts: message.ts, kind, text: redactResultSecrets(text), partial: message.partial })
+		remaining -= text.length
+	}
+	return rows.reverse()
 }
 
 export function describeWorkers(
 	{ run, nodes }: OrchestrationSnapshot,
 	live: ReadonlyMap<string, Task> = new Map(),
 	pending: ReadonlySet<Task> = new Set(),
-	recent: ReadonlyMap<string, string[]> = new Map(),
+	recent: ReadonlyMap<string, Activity> = new Map(),
 ): WorkerOverview {
 	return {
 		rootTaskId: run.rootTaskId,
@@ -89,7 +116,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 	private readonly slots = new Map<Task, Slot>()
 	private readonly pending = new Set<Task>()
 	private snapshot?: OrchestrationSnapshot
-	private readonly recent = new Map<string, string[]>()
+	private readonly recent = new Map<string, Activity>()
 	private refreshTimer?: ReturnType<typeof setTimeout>
 	private readonly workspaces: GitWorkerWorkspaceRegistry
 	private warned = false
@@ -130,8 +157,6 @@ export class AgentRuntime implements OrchestrationExecutor {
 
 	respond(message: WebviewMessage) {
 		const response = message.askResponse
-		if (response !== "yesButtonClicked" && response !== "noButtonClicked" && response !== "messageResponse")
-			return false
 		if (!message.taskId || !message.instanceId || typeof message.messageTs !== "number") return false
 		for (const task of this.pending) {
 			const slot = this.slots.get(task)
@@ -145,6 +170,14 @@ export class AgentRuntime implements OrchestrationExecutor {
 				task.instanceId !== message.instanceId
 			)
 				continue
+			if (message.pauseWorkerAutoApproval) {
+				if (task.lastMessageTs !== message.messageTs || task.clineMessages.at(-1)?.ask !== "followup")
+					return false
+				task.cancelAutoApprovalTimeout()
+				return true
+			}
+			if (response !== "yesButtonClicked" && response !== "noButtonClicked" && response !== "messageResponse")
+				return false
 			if (!task.respondToWorkerAsk(message.messageTs, response, message.text, message.executionId)) return false
 			this.pending.delete(task)
 			this.refresh()
