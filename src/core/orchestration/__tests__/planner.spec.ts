@@ -26,6 +26,23 @@ const plan = (
 
 describe("planner adapter", () => {
 	it("parses a valid plan", () => expect(parseAndValidatePlan(plan(), limits)[0].nodeId).toBe("a"))
+	it("normalizes omitted, null and single-pattern exclusions across four nodes", () => {
+		const nodes = [undefined, null, ".git/**", ["vendor/**"]].map((exclude, index) => ({
+			...JSON.parse(plan()).nodes[0],
+			id: "n" + index,
+			fileScopes: { include: ["src"], exclude },
+		}))
+		const scopes = parseAndValidatePlan(plan(nodes), limits).map((node) => node.inputContract.fileScopes)
+		expect(scopes.map((scope) => scope.exclude)).toEqual([[], [], [".git/**"], ["vendor/**"]])
+	})
+	it.each([false, 42, { pattern: "src" }, ["src", null], "../private"])(
+		"rejects malformed or unsafe exclusions %j",
+		(exclude) => {
+			const node = JSON.parse(plan()).nodes[0]
+			node.fileScopes.exclude = exclude
+			expect(() => parseAndValidatePlan(plan([node]), limits)).toThrow(/exclude/)
+		},
+	)
 	it("preserves Git exclusions across independent nodes", () => {
 		const exclude = [".git/**", "**/.git/**", ".git"]
 		const nodes = ["n1", "n2", "n3"].map((id) => ({
