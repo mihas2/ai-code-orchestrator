@@ -422,6 +422,16 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 			askResponse,
 		})
 		const yes = answer(first, "yesButtonClicked")
+		for (const worker of entered) {
+			expect(worker.clineMessages[0].text).toContain("Do work")
+			expect(worker.clineMessages[0].text).not.toContain("test auto-approval inheritance")
+		}
+		const compress = { ...yes, askResponse: undefined, messageTs: undefined, workerAction: "condense" as const }
+		expect(host.respondToWorker({ ...compress, orchestrationNodeId: second.id })).toBe(false)
+		expect(host.respondToWorker({ ...compress, askResponse: "yesButtonClicked" })).toBe(false)
+		expect(host.respondToWorker(compress)).toBe(true)
+		expect(host.getWorkerOverview()?.nodes.map((n) => n.context?.condense)).toEqual([undefined, "queued"])
+		expect(host.getWorkerOverview()?.nodes.map((n) => n.request?.ask)).toEqual(["tool", "tool"])
 		expect(host.getChatTask()).toBe(root)
 		expect(host.respondToWorker({ ...yes, messageTs: yes.messageTs - 1 })).toBe(false)
 		expect(host.respondToWorker({ ...yes, orchestrationNodeId: second.id })).toBe(false)
