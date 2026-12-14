@@ -1168,9 +1168,14 @@ export class ClineProvider
 	private readonly planningRoots = new WeakSet<Task>()
 	private readonly cancelRunOnAbort = new WeakMap<Task, () => void>()
 
-	private trackOrchestration(root: Task, service: OrchestrationService, runId: string) {
+	private untrackOrchestration(root: Task) {
 		const previous = this.cancelRunOnAbort.get(root)
 		if (previous) root.off(AiCodeOrchestratorEventName.TaskAborted, previous)
+		this.cancelRunOnAbort.delete(root)
+	}
+
+	private trackOrchestration(root: Task, service: OrchestrationService, runId: string) {
+		this.untrackOrchestration(root)
 		const cancel = () => {
 			void service.cancel(runId, root.taskId).catch((error) => this.log(String(error)))
 		}
@@ -1191,6 +1196,25 @@ export class ClineProvider
 		const { runId, activeNodeIds, status } = snapshot.run
 		const live = activeNodeIds.some((id) => service.getWorkerHandle(runId, id))
 		if (!live && !snapshot.pendingApproval) {
+			if (
+				!reply.text?.trim() &&
+				!reply.images?.length &&
+				!activeNodeIds.length &&
+				snapshot.nodes.some((node) => node.status === "failed")
+			) {
+				this.trackOrchestration(root, service, runId)
+				try {
+					if (status === "paused") await service.resume(runId)
+					if (!root.abort && root === this.getCurrentTask())
+						await service.retryFailedWorkers(runId, root.taskId)
+				} catch (error) {
+					if (!root.abort && root === this.getCurrentTask()) {
+						this.untrackOrchestration(root)
+						await root.finishOrchestration("error", error instanceof Error ? error.message : String(error))
+					}
+				}
+				return true
+			}
 			// Worker processes cannot survive an extension host restart. Close the
 			// orphan before replanning, without asking for the same reply twice.
 			this.replacingRunId = runId
@@ -1568,7 +1592,19 @@ export class ClineProvider
 								"error",
 								snapshot.run.error?.message || "Orchestration failed",
 							)
-						} else if (event.type === "nodeStatusChanged" && event.payload.status === "failed") {
+						} else if (event.type === "orchestrationError" && event.payload.status === "workers_failed") {
+							// Closing the chat while waiting for Resume must not cancel the saved batch.
+							this.untrackOrchestration(root)
+							const summary = snapshot.nodes
+								.filter((node) => node.status === "failed")
+								.map((node) => node.title + " — " + (node.error?.message ?? "Worker failed"))
+								.join("\n")
+							await root.finishOrchestration("error", summary)
+						} else if (
+							event.type === "nodeStatusChanged" &&
+							event.payload.status === "failed" &&
+							snapshot.run.activeNodeIds.length
+						) {
 							const failed = snapshot.nodes.find((n) => n.nodeId === event.payload.nodeId)
 							if (failed?.error) await root.say("error", failed.title + " — " + failed.error.message)
 						}
