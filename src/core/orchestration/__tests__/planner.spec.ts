@@ -25,35 +25,16 @@ const plan = (
 ) => JSON.stringify({ version: 1, nodes })
 
 describe("planner adapter", () => {
-	it("keeps compatible coding phases together and redirects the review handoff", () => {
-		const chain = ["Diagnose", "Fix if confirmed", "Test", "Review"].map((objective, i) => ({
-			...JSON.parse(plan()).nodes[0],
-			id: String(i),
-			objective,
-			dependencies: i ? [String(i - 1)] : [],
-			acceptanceCriteria: [objective],
-			role: i === 3 ? "reviewer" : "worker",
-			fileScopes: { include: ["src"], write: i === 3 ? [] : ["src/a.ts"] },
-		}))
-		const result = parseAndValidatePlan(plan(chain), limits)
-		expect(result.map((n) => n.nodeId)).toEqual(["0", "3"])
-		expect(result[0].inputContract).toMatchObject({
-			tokenBudget: 30,
-			acceptanceCriteria: ["Diagnose", "Fix if confirmed", "Test"],
-		})
-		expect(result[1].dependsOn).toEqual(["0"])
-		expect(() => parseAndValidatePlan(plan(chain), { ...limits, maxChildTokens: 15 })).toThrow()
-	})
-	it("preserves separate scopes, parallel branches and joins", () => {
-		const nodes = [[], ["0"], ["0"], ["1", "2"], ["3"]].map((dependencies, i) => ({
-			...JSON.parse(plan()).nodes[0],
-			id: String(i),
-			dependencies,
-			fileScopes: { include: ["src"], write: ["src/" + i] },
-		}))
-		expect(parseAndValidatePlan(plan(nodes), limits).map((n) => n.dependsOn)).toEqual(
-			nodes.map((n) => n.dependencies),
+	it("never merges sequential assignments with identical roles and scopes", () => {
+		const phase = { ...JSON.parse(plan()).nodes[0], fileScopes: { include: ["src"], exclude: [] } }
+		const nodes = parseAndValidatePlan(
+			plan([phase, { ...phase, id: "b", dependencies: ["a"], objective: "Verify" }]),
+			limits,
 		)
+		expect(nodes.map((n) => [n.nodeId, n.dependsOn, n.objective])).toEqual([
+			["a", [], "Implement"],
+			["b", ["a"], "Verify"],
+		])
 	})
 	it("parses a valid plan", () => expect(parseAndValidatePlan(plan(), limits)[0].nodeId).toBe("a"))
 	it("normalizes omitted, null and single-pattern exclusions across four nodes", () => {
