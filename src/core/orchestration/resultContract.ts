@@ -72,30 +72,74 @@ export function redactResultSecrets(value: string): string {
 		.replace(jwtPattern, "[REDACTED]")
 }
 
-function candidateJson(text: string): string[] {
-	const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((match) => match[1].trim())
-	const candidates = [...fenced]
-	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
-		let depth = 0
-		let quoted = false
-		let escaped = false
-		for (let index = start; index < text.length; index++) {
-			const char = text[index]
-			if (quoted) {
-				if (escaped) escaped = false
-				else if (char === "\\") escaped = true
-				else if (char === '"') quoted = false
-				continue
-			}
-			if (char === '"') quoted = true
-			else if (char === "{") depth++
-			else if (char === "}" && --depth === 0) {
-				candidates.push(text.slice(start, index + 1))
-				break
-			}
+// The final report may be fenced or surrounded by prose. Scan once, keeping
+// nested objects (especially tests and findings) inside their parent report.
+function finalJson(text: string): string | undefined {
+	let start = -1
+	let depth = 0
+	let quoted = false
+	let escaped = false
+	let last: string | undefined
+	for (let i = 0; i < text.length; i++) {
+		const char = text[i]
+		if (depth === 0) {
+			if (char !== "{" && char !== "[") continue
+			start = i
+			depth = 1
+		} else if (quoted) {
+			if (escaped) escaped = false
+			else if (char === "\\") escaped = true
+			else if (char === '"') quoted = false
+		} else if (char === '"') quoted = true
+		else if (char === "{" || char === "[") depth++
+		else if ((char === "}" || char === "]") && --depth === 0) {
+			const candidate = text.slice(start, i + 1)
+			// A trailing Markdown citation like [1] must not replace the report.
+			if (!last || text[start] === "{" || candidate.includes("{")) last = candidate
 		}
 	}
-	return [...new Set(candidates)]
+	// A truncated final report must not resurrect an earlier example.
+	return depth ? text.slice(start) : last
+}
+
+export function parseWorkerReport(text: string): ResultContract {
+	const json = finalJson(text)
+	if (!json) throw new Error("result_contract_invalid: expected a JSON report in attempt_completion.result")
+	let value: unknown
+	try {
+		value = JSON.parse(json)
+	} catch {
+		throw new Error("result_contract_invalid: incomplete or malformed JSON in attempt_completion.result")
+	}
+	if (
+		Array.isArray(value) ||
+		(value &&
+			typeof value === "object" &&
+			"severity" in value &&
+			"message" in value &&
+			!("contractVersion" in value))
+	) {
+		throw new Error("result_contract_invalid: return the complete report with review items inside findings[]")
+	}
+	const parsed = resultContractSchema.safeParse(value)
+	if (parsed.success) return parsed.data
+
+	// Report field paths, not the full Zod payload or potentially sensitive model output.
+	const issues = parsed.error.issues.slice(0, 4).map((issue) => {
+		const field =
+			issue.path
+				.map((part) => (typeof part === "number" ? "[" + part + "]" : "." + part))
+				.join("")
+				.slice(1) || "report"
+		const detail =
+			issue.code === "invalid_enum_value"
+				? "expected " + issue.options.join(" | ")
+				: issue.code === "unrecognized_keys"
+					? "unexpected fields"
+					: issue.message
+		return field + ": " + detail
+	})
+	throw new Error("result_contract_invalid: " + issues.join("; "))
 }
 
 function realpathWithMissingLeaf(file: string): string {
@@ -185,32 +229,22 @@ export function extractResultContract(input: {
 			: Array.isArray(assistant?.content)
 				? assistant.content.map((block: any) => (block?.type === "text" ? block.text : "")).join("\n")
 				: ""
-	const transcripts = [completion?.text, assistantText].filter((text): text is string => !!text)
-	if (!transcripts.length) throw new Error("result_contract_missing: completed Task has no final completion response")
-	let validationError = ""
-	for (const transcript of transcripts)
-		for (const candidate of candidateJson(transcript)) {
-			try {
-				const parsed = resultContractSchema.safeParse(JSON.parse(candidate))
-				if (!parsed.success) {
-					validationError = parsed.error.message
-					continue
-				}
-				const result = redactContract(enforceScopes(parsed.data, input.fileScopes, input.cwd))
-				return {
-					result,
-					rawTranscript: input.persistTranscript ? redactResultSecrets(transcripts.join("\n\n")) : undefined,
-					usage: input.usage ?? {},
-					route: input.route,
-					artifactRefs: result.artifactRefs,
-				}
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error)
-				if (message.startsWith("scope_violation:")) throw error
-				validationError = message
-			}
-		}
-	throw new Error(`result_contract_invalid: ${validationError || "no valid JSON object found"}`)
+	// Only use history when the tool did not provide a final result. An older
+	// assistant example must never mask an invalid or out-of-scope completion.
+	const text = completion?.text ?? assistantText
+	if (!text) throw new Error("result_contract_missing: completed Task has no final completion response")
+	const result = redactContract(enforceScopes(parseWorkerReport(text), input.fileScopes, input.cwd))
+	return {
+		result,
+		rawTranscript: input.persistTranscript ? redactResultSecrets(text) : undefined,
+		usage: input.usage ?? {},
+		route: input.route,
+		artifactRefs: result.artifactRefs,
+	}
 }
 
-export const RESULT_CONTRACT_INSTRUCTION = `Begin work immediately by calling the most relevant native inspection or execution tool; do not reply with a text-only plan or reasoning. Every assistant turn must contain a native tool call. Use attempt_completion only after the objective is complete. Your final attempt_completion response MUST end with one JSON ResultContract object (plain or fenced JSON) with exactly these fields: contractVersion=1; status (completed|partial|failed); summary; filesRead; filesChanged; artifactRefs; tests [{command,passed,exitCode?,outputRef?}]; assumptions; risks; openQuestions; nextActions; optional findings [{id,severity,message,title?,file?,line?,evidence?,recommendation?,acceptanceCriterionRef?}] for reviewer-role workers. Report workspace-relative paths only and only within the declared file scopes. Do not include credentials, tokens, passwords, or secret values. Missing or invalid JSON makes the worker result fail.`
+export const WORKER_REPORT_FORMAT = `Set attempt_completion.result to a string containing ONE complete JSON object with this shape:
+{"contractVersion":1,"status":"completed","summary":"Describe the actual outcome","filesRead":[],"filesChanged":[],"artifactRefs":[],"tests":[],"assumptions":[],"risks":[],"openQuestions":[],"nextActions":[],"findings":[]}
+Use status "completed", "partial" or "failed" honestly. Include all arrays, using [] when empty. Use workspace-relative paths within the declared scopes. Leave artifactRefs empty. Each entry in tests must contain command (string) and passed (boolean), with optional exitCode (integer) and outputRef (string). Each reviewer finding belongs inside findings[], with id, severity (blocker|major|minor|note) and message as strings. Optional fields are title, file, evidence, recommendation, acceptanceCriterionRef (strings) and line (positive integer). Omit unavailable optional fields. Never include credentials, tokens, passwords or secret values.`
+
+export const RESULT_CONTRACT_INSTRUCTION = `Begin work immediately by calling the most relevant native inspection or execution tool. Every assistant turn must contain a native tool call. Use attempt_completion only after finishing the work. ${WORKER_REPORT_FORMAT}`
