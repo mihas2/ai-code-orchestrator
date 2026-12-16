@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "최대 병렬 워커 수",
 			"maxDepth": "최대 깊이",
 			"maxReworkAttempts": "최대 재작업 횟수",
-			"timeoutMs": "시간 제한(ms)",
+			"timeoutMs": "하위 작업 유휴 시간 제한(ms)",
 			"maxRunTokens": "실행당 최대 토큰",
 			"maxRunCost": "실행당 최대 비용",
 			"maxChildTokens": "하위 작업 최대 토큰",
