@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useState } from "react"
-import type { WorkerOverview } from "@ai-code-orchestrator/types"
+import { Clock, FoldVertical, TerminalSquare } from "lucide-react"
+import { ToolMessage } from "./ChatRow"
+import { CommandExecution } from "./CommandExecution"
+import { McpExecution } from "./McpExecution"
+import McpResourceRow from "../mcp/McpResourceRow"
+import { TerminalOutput } from "./TerminalOutput"
+import type { ClineMessage, ClineSayTool, WorkerOverview } from "@ai-code-orchestrator/types"
 import { useAppTranslation } from "@src/i18n/TranslationContext"
 import { vscode } from "@src/utils/vscode"
 
 import MarkdownBlock from "../common/MarkdownBlock"
 import DiffView from "../common/DiffView"
 import { FollowUpSuggest } from "./FollowUpSuggest"
-import { Clock, FoldVertical } from "lucide-react"
 import { LucideIconButton } from "./LucideIconButton"
 import { ContextUsageRows } from "./ContextWindowProgress"
 import { ReasoningBlock } from "./ReasoningBlock"
@@ -118,23 +123,176 @@ function ToolDetails({ text, pending = false }: { text: string; pending?: boolea
 	)
 }
 
-function WorkerMessage({ entry }: { entry: Worker["activity"][number] }) {
+function WorkerTool({
+	message,
+	history,
+	pending = false,
+}: {
+	message: ClineMessage
+	history: ClineMessage[]
+	pending?: boolean
+}) {
+	const text = message.text ?? ""
+	const [expanded, setExpanded] = useState(pending)
+	const { t } = useAppTranslation()
+	const data = useMemo(() => parseObject(text), [text])
+	const fallback = <ToolDetails text={text} pending={pending} />
+	if (!data || typeof data.tool !== "string") return fallback
+	// Reuse the read and diff rows without mounting foreground batch approval controls.
+	const files = data.batchFiles ?? data.batchDiffs
+	if (Array.isArray(files) && files.length && files.every((file) => typeof file?.path === "string")) {
+		return (
+			<>
+				{files.some((file) => file.isOutsideWorkspace) && (
+					<div className="text-vscode-editorWarning-foreground">{t("chat:workers.outside")}</div>
+				)}
+				{files.some((file) => file.isProtected) && (
+					<div className="text-vscode-errorForeground">{t("chat:workers.protected")}</div>
+				)}
+				{files.map((file, i) => (
+					<WorkerTool
+						key={i}
+						history={history}
+						pending={pending}
+						message={{
+							...message,
+							text: JSON.stringify({
+								tool: data.batchFiles ? "readFile" : "appliedDiff",
+								path: file.path,
+								content: file.content,
+								reason: file.lineSnippet,
+								isOutsideWorkspace: file.isOutsideWorkspace,
+								isProtected: file.isProtected,
+								diffStats: file.diffStats,
+							}),
+						}}
+					/>
+				))}
+			</>
+		)
+	}
+	if (
+		data.tool === "updateTodoList" &&
+		(!Array.isArray(data.todos) || !data.todos.every((item) => typeof item?.content === "string"))
+	)
+		return fallback
+	return (
+		<ToolMessage
+			worker
+			tool={data as unknown as ClineSayTool}
+			message={message}
+			clineMessages={history}
+			isLast={pending}
+			isExpanded={expanded}
+			handleToggleExpand={() => setExpanded((value) => !value)}
+			fallback={fallback}
+		/>
+	)
+}
+
+type Entry = Worker["activity"][number]
+type Row = { entry: Entry; output?: string }
+
+// Keep command output scoped to this worker. The activity window may begin
+// inside a command, in which case the standalone terminal output stays visible.
+function workerRows(activity: Entry[]) {
+	const rows: Row[] = []
+	const tools: ClineMessage[] = []
+	let command: Row | undefined
+	let mcp: Row | undefined
+	for (const entry of activity) {
+		if (typeof entry !== "string") {
+			if (entry.kind === "tool")
+				tools.push({ ts: entry.ts, type: "ask", ask: "tool", text: entry.text, partial: entry.partial })
+			if (entry.kind === "mcp_server_response" && mcp) {
+				mcp.output = mcp.output ? mcp.output + "\n" + entry.text : entry.text
+				continue
+			}
+			if (entry.kind === "command_output" && command) {
+				command.output = command.output ? command.output + "\n" + entry.text : entry.text
+				continue
+			}
+		}
+		const row = { entry }
+		if (typeof entry !== "string" && entry.kind === "command") command = row
+		if (typeof entry !== "string" && entry.kind === "use_mcp_server") mcp = row
+		rows.push(row)
+	}
+	return { rows, tools }
+}
+
+function WorkerMcp({ text, output, pending = false }: { text: string; output?: string; pending?: boolean }) {
+	const data = parseObject(text)
+	if (data && typeof data.serverName === "string") {
+		const serverName = data.serverName
+		if (
+			data.type === "use_mcp_tool" &&
+			typeof data.toolName === "string" &&
+			(data.arguments === undefined || typeof data.arguments === "string")
+		) {
+			const args = data.arguments
+			return (
+				<McpExecution
+					serverName={serverName}
+					toolName={data.toolName}
+					isArguments
+					text={args}
+					useMcpServer={{
+						type: "use_mcp_tool",
+						serverName,
+						toolName: data.toolName,
+						arguments: args,
+						response: output,
+					}}
+				/>
+			)
+		}
+		if (data.type === "access_mcp_resource" && typeof data.uri === "string") {
+			return (
+				<>
+					<strong>{serverName}</strong>
+					<McpResourceRow item={{ name: "", uri: data.uri }} />
+					{output && <Literal text={output} />}
+				</>
+			)
+		}
+	}
+	return (
+		<>
+			<ToolDetails text={text} pending={pending} />
+			{output && <Literal text={output} />}
+		</>
+	)
+}
+
+function WorkerCommand({ text, ts, output = "" }: { text: string; ts: number; output?: string }) {
+	const { t } = useAppTranslation()
+	return (
+		<CommandExecution
+			executionId={String(ts)}
+			text={text}
+			workerOutput={output}
+			icon={<TerminalSquare className="size-4" aria-label="Terminal icon" />}
+			title={<strong>{t("chat:contextMenu.terminal")}</strong>}
+		/>
+	)
+}
+
+function WorkerMessage({ entry, output, history }: { entry: Entry; output?: string; history: ClineMessage[] }) {
 	const { t } = useAppTranslation()
 	if (typeof entry === "string") return <MarkdownBlock markdown={entry} />
 	const { kind, text, ts, partial } = entry
 	switch (kind) {
 		case "tool":
+			return <WorkerTool message={{ ts, type: "ask", ask: "tool", text, partial }} history={history} />
 		case "use_mcp_server":
-			return <ToolDetails text={text} />
-		case "command":
+			return <WorkerMcp text={text} output={output} />
+		case "mcp_server_response":
 			return <Literal text={text} />
+		case "command":
+			return <WorkerCommand text={text} ts={ts} output={output} />
 		case "command_output":
-			return (
-				<details>
-					<summary className="cursor-pointer text-xs">{t("chat:commandOutput")}</summary>
-					<Literal text={text} />
-				</details>
-			)
+			return <TerminalOutput content={text} />
 		case "reasoning":
 			return <ReasoningBlock content={text} ts={ts} isStreaming={!!partial} isLast={!!partial} />
 		case "user_feedback":
@@ -291,7 +449,15 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 				</>
 			) : (
 				<>
-					{tool ? <ToolDetails text={text} pending /> : <Literal text={text} />}
+					{request.ask === "tool" ? (
+						<WorkerTool pending message={{ ts: request.ts, type: "ask", ask: "tool", text }} history={[]} />
+					) : request.ask === "command" ? (
+						<WorkerCommand ts={request.ts} text={text} />
+					) : tool ? (
+						<WorkerMcp text={text} pending />
+					) : (
+						text && <Literal text={text} />
+					)}
 					<div className="flex flex-wrap gap-2">
 						<button
 							type="button"
@@ -319,6 +485,7 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 	const [open, setOpen] = useState(false)
 	const [draft, setDraft] = useState("")
 	const context = node.context
+	const { rows, tools } = useMemo(() => workerRows(open ? node.activity : []), [open, node.activity])
 	const live = active && node.taskId && node.instanceId && ["running", "waiting"].includes(node.status)
 	const pause = live && context?.pause
 	const pauseLabel = t(pause ? "chat:workers.resumeWorker" : "chat:workers.pauseWorker")
@@ -520,11 +687,11 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 					{open && (
 						<>
 							<MarkdownBlock markdown={node.objective} />
-							{node.activity.map((entry, i) => (
+							{rows.map(({ entry, output }, i) => (
 								<div
 									key={typeof entry === "string" ? i : entry.ts}
 									className="border-t border-vscode-panel-border py-1.5">
-									<WorkerMessage entry={entry} />
+									<WorkerMessage entry={entry} output={output} history={tools} />
 								</div>
 							))}
 							{node.result && (
