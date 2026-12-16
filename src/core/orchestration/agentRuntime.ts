@@ -27,6 +27,7 @@ type Slot = {
 	// Tasks hold only a WeakRef to their provider. Keep this view alive through disposal.
 	view: ClineProvider
 	restart: (guidance?: string) => void
+	progress: () => void
 }
 
 type Activity = WorkerOverview["nodes"][number]["activity"]
@@ -228,6 +229,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 						task.lastMessageTs !== ask.ts
 					)
 						return false
+					slot.progress()
 					slot.restart(message.text?.trim())
 					return true
 				}
@@ -248,6 +250,8 @@ export class AgentRuntime implements OrchestrationExecutor {
 			if (response !== "yesButtonClicked" && response !== "noButtonClicked" && response !== "messageResponse")
 				return false
 			if (!task.respondToWorkerAsk(message.messageTs, response, message.text, message.executionId)) return false
+			// The ask loop emits TaskAskResponded asynchronously, after this reply.
+			slot.progress()
 			this.pending.delete(task)
 			this.refresh()
 			return true
@@ -287,7 +291,6 @@ export class AgentRuntime implements OrchestrationExecutor {
 		// A fresh conversation keeps the node, its workspace, budget and watchdog.
 		let closed = false
 		let current: ExecutionHandle
-		let previousPausedMs = 0
 		let restarting: Promise<void> | undefined
 		const prior = { inputTokens: 0, outputTokens: 0, cost: 0 }
 		const attempt = node.attempt
@@ -309,7 +312,6 @@ export class AgentRuntime implements OrchestrationExecutor {
 			})
 
 		const restart = (guidance?: string) => {
-			previousPausedMs += current.pausedMs ?? 0
 			restarting = current
 				.cancel()
 				.then(() => {
@@ -321,12 +323,19 @@ export class AgentRuntime implements OrchestrationExecutor {
 			let settled = false
 			let stopped = false
 			let task: Task
+			// Compare timestamps on the same active clock, even across multiple pauses.
+			const activeNow = () => Date.now() - (task.workerPausedMs ?? 0)
+			let lastProgress = Date.now()
+			const progress = () => {
+				lastProgress = activeNow()
+			}
 			const showAsk = () => {
 				if (!this.slots.has(task)) return
 				this.pending.add(task)
 				this.refresh()
 			}
 			const answered = () => {
+				progress()
 				if (this.pending.delete(task)) this.refresh()
 			}
 			if (this.host.getCurrentTask() !== root || root.abort || run.cancellationRequested)
@@ -379,7 +388,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 				].join("\n\n"),
 			})
 			node.taskId = task.taskId
-			this.slots.set(task, { root, runId: run.runId, nodeId: node.nodeId, view, restart })
+			this.slots.set(task, { root, runId: run.runId, nodeId: node.nodeId, view, restart, progress })
 			this.refresh()
 			const complete = async (_id: string, tokens: TokenUsage) => {
 				if (settled || stopped) return
@@ -440,6 +449,8 @@ export class AgentRuntime implements OrchestrationExecutor {
 				task.off(Events.TaskCompleted, complete)
 				task.off(Events.TaskAborted, aborted)
 				task.off(Events.TaskAskResponded, answered)
+				task.off(Events.Message, progress)
+				task.off(Events.TaskTokenUsageUpdated, progress)
 				if (this.snapshot?.run.runId === run.runId) {
 					this.recent.set(node.nodeId, recentActivity(task))
 					this.contexts.set(node.nodeId, task.workerContext)
@@ -451,6 +462,9 @@ export class AgentRuntime implements OrchestrationExecutor {
 			task.on(Events.TaskCompleted, complete)
 			task.on(Events.TaskAborted, aborted)
 			task.on(Events.TaskAskResponded, answered)
+			task.on(Events.Message, progress)
+			task.on(Events.TaskTokenUsageUpdated, progress)
+			const pending = this.pending
 			// Subscribe before the first instruction. A fast worker may finish during dispatch.
 			void task.runWorker().then(
 				() => {
@@ -463,8 +477,16 @@ export class AgentRuntime implements OrchestrationExecutor {
 
 			return {
 				taskId: task.taskId,
-				get pausedMs() {
-					return task.workerPausedMs
+				get idleMs() {
+					// command_output offers controls while a command is still running.
+					// A silent process must still be subject to the inactivity timeout.
+					if (!stopped && pending.has(task)) {
+						const ask = task.clineMessages.find(
+							(m) => m.ts === task.lastMessageTs && m.type === "ask" && !m.partial,
+						)
+						if (ask && ask.ask !== "command_output") return 0
+					}
+					return Math.max(0, activeNow() - lastProgress)
 				},
 				cancel: async () => {
 					if (stopped) return
@@ -493,8 +515,8 @@ export class AgentRuntime implements OrchestrationExecutor {
 			throw error
 		}
 		return {
-			get pausedMs() {
-				return previousPausedMs + (current.pausedMs ?? 0)
+			get idleMs() {
+				return current.idleMs
 			},
 			get taskId() {
 				return current.taskId
