@@ -125,6 +125,7 @@ import {
 	checkpointDiff,
 } from "../checkpoints"
 import { processUserContentMentions } from "../mentions/processUserContentMentions"
+import { redactResultSecrets } from "../orchestration/resultContract"
 import { getMessagesSinceLastSummary, summarizeConversation, getEffectiveApiHistory } from "../condense"
 import { MessageQueueService } from "../message-queue/MessageQueueService"
 import { AutoApprovalHandler, checkAutoApproval } from "../auto-approval"
@@ -1669,8 +1670,22 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 		// Wait for askResponse to be set
 		await pWaitFor(
-			() => {
+			async () => {
 				if (this.abort) return true
+				// The presenter can ask about repetition before the stream is committed.
+				// Serialize compression with the reply, never with an in-flight API write.
+				if (
+					this.workerPermissions &&
+					(type === "mistake_limit_reached" || this.workerPause) &&
+					this.lastMessageTs === askTs &&
+					!this.isStreaming &&
+					(!this.didCompleteReadingStream || this.assistantMessageSavedToHistory)
+				) {
+					if (this.workerPause) await this.waitForWorkerResume()
+					if (this.workerCondense) await this.condenseWorkerAtBoundary()
+					if (this.abort) return true
+				}
+				if (this.workerPause && this.lastMessageTs === askTs) return false
 				if (this.askResponse !== undefined || this.lastMessageTs !== askTs) {
 					return true
 				}
@@ -2062,6 +2077,41 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 	// Never use the normal chat queue here: queued chat messages can approve a pending tool.
 	private readonly workerNotes: string[] = []
+	private workerCondenseError?: string
+	private workerPause?: "queued" | "paused"
+	private pausedSince?: number
+	private pausedTotal = 0
+
+	get workerPausedMs() {
+		return this.pausedTotal + (this.pausedSince === undefined ? 0 : Date.now() - this.pausedSince)
+	}
+
+	// Do not use the legacy isPaused flag: it exits the delegation loop.
+	async waitForWorkerResume() {
+		if (!this.workerPause || this.abort) return
+		this.workerPause = "paused"
+		this.pausedSince = Date.now()
+		try {
+			await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+			await pWaitFor(
+				async () => {
+					if (this.abort) return true
+					if (
+						this.workerCondense &&
+						!this.isStreaming &&
+						(!this.didCompleteReadingStream || this.assistantMessageSavedToHistory)
+					)
+						await this.condenseWorkerAtBoundary()
+					return !this.workerPause || this.abort
+				},
+				{ interval: 100 },
+			)
+		} finally {
+			this.pausedTotal += Date.now() - this.pausedSince
+			this.pausedSince = undefined
+		}
+	}
+
 	private workerCondense?: "queued" | "running"
 
 	get workerContext() {
@@ -2075,6 +2125,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			window: info.contextWindow,
 			maxOutput: getModelMaxOutputTokens({ modelId: id, model: info, settings: this.apiConfiguration }),
 			condense: this.workerCondense,
+			condenseError: this.workerCondenseError,
+			pause: this.workerPause,
 			queued: this.workerNotes.length,
 		}
 	}
@@ -2083,10 +2135,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		return this.workerNotes.length > 0
 	}
 
-	queueWorkerAction(action: "note" | "condense", text?: string) {
+	queueWorkerAction(action: "note" | "condense" | "pause" | "resume", text?: string) {
 		if (!this.workerPermissions || this.abort || this.completionStatus !== TaskCompletionStatus.RUNNING)
 			return false
-		if (action === "condense") {
+		if (action === "pause") {
+			if (this.workerPause) return false
+			this.workerPause = "queued"
+			if (this.clineMessages.find((m) => m.ts === this.lastMessageTs)?.ask === "followup")
+				this.cancelAutoApprovalTimeout()
+		} else if (action === "resume") {
+			if (!this.workerPause) return false
+			this.workerPause = undefined
+		} else if (action === "condense") {
 			if (this.workerCondense) return false
 			this.workerCondense = "queued"
 		} else if (action === "note" && text?.trim()) {
@@ -2102,7 +2162,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
 			await this.condenseContext()
 		} catch (error) {
-			if (!this.abort) await this.say("condense_context_error", String(error))
+			if (!this.abort) {
+				this.workerCondenseError = redactResultSecrets(String(error)).slice(0, 2000)
+				await this.say(
+					"condense_context_error",
+					this.workerCondenseError,
+					undefined,
+					false,
+					undefined,
+					undefined,
+					{ isNonInteractive: true },
+				)
+			}
 		} finally {
 			this.workerCondense = undefined
 			if (!this.abort) await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
@@ -2110,9 +2181,14 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	}
 
 	public async condenseContext(): Promise<void> {
-		// CRITICAL: Flush any pending tool results before condensing
-		// to ensure tool_use/tool_result pairs are complete in history
-		await this.flushPendingToolResultsToHistory()
+		// A paused worker may still be collecting tool results. Leave this turn
+		// intact so its tool_use IDs are paired with the real results on resume.
+		const workerBoundary = this.workerCondense === "running"
+		if (!workerBoundary) await this.flushPendingToolResultsToHistory()
+		const tail =
+			workerBoundary && this.apiConversationHistory.at(-1)?.role === "assistant"
+				? this.apiConversationHistory.slice(-1)
+				: []
 
 		const systemPrompt = await this.getSystemPrompt()
 
@@ -2169,7 +2245,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			errorDetails,
 			condenseId,
 		} = await summarizeConversation({
-			messages: this.apiConversationHistory,
+			messages: tail.length ? this.apiConversationHistory.slice(0, -1) : this.apiConversationHistory,
 			apiHandler: this.api,
 			systemPrompt,
 			taskId: this.taskId,
@@ -2181,7 +2257,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			cwd: this.cwd,
 			aicoIgnoreController: this.aicoIgnoreController,
 		})
+		if (this.abort) return
 		if (error) {
+			if (workerBoundary) this.workerCondenseError = redactResultSecrets(error).slice(0, 2000)
 			await this.say(
 				"condense_context_error",
 				error,
@@ -2193,8 +2271,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			)
 			return
 		}
-		if (this.abort) return
-		await this.overwriteApiConversationHistory(messages)
+		await this.overwriteApiConversationHistory([...messages, ...tail])
+		if (workerBoundary) this.workerCondenseError = undefined
 
 		const contextCondense: ContextCondense = {
 			summary,
@@ -3498,6 +3576,22 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 				// The previous tool results are now in history and the streaming buffers are empty.
 				if (this.workerCondense) await this.condenseWorkerAtBoundary()
+				while (this.workerPause && !this.abort) {
+					await this.waitForWorkerResume()
+					if (this.abort) return false
+					// The user turn was already saved before this boundary.
+					const notes = this.workerNotes.splice(0)
+					if (notes.length) {
+						await this.addToApiConversationHistory({
+							role: "user",
+							content: notes.map((text) => ({
+								type: "text" as const,
+								text: "<user_message>\n" + text + "\n</user_message>",
+							})),
+						})
+						for (const note of notes) await this.say("user_feedback", note)
+					}
+				}
 
 				// Cache model info once per API request to avoid repeated calls during streaming
 				// This is especially important for tools and background usage collection
