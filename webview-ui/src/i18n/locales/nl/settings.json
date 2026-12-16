@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "Maximaal aantal parallelle workers",
 			"maxDepth": "Maximale diepte",
 			"maxReworkAttempts": "Maximaal aantal herbewerkingspogingen",
-			"timeoutMs": "Time-out (ms)",
+			"timeoutMs": "Time-out bij inactiviteit van de deeltaak (ms)",
 			"maxRunTokens": "Maximaal aantal tokens per uitvoering",
 			"maxRunCost": "Maximale kosten per uitvoering",
 			"maxChildTokens": "Maximaal aantal tokens per subtaak",
