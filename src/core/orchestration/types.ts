@@ -113,6 +113,7 @@ export interface OrchestrationNode {
 	nodeId: string
 	runId: string
 	taskId?: string
+	profileName?: string
 	workspaceMode?: "shared" | "isolated"
 	role: string
 	mode: string
