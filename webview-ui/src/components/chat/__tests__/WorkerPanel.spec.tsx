@@ -64,7 +64,12 @@ describe("WorkerPanel", () => {
 	})
 
 	it("shows individual context and sends guidance without approving a pending command", () => {
-		const worker = { ...overview.nodes[1], context: { tokens: 500, window: 2000, queued: 0 } }
+		const worker = {
+			...overview.nodes[1],
+			model: "reviewer",
+			profileName: "Local proxy",
+			context: { tokensIn: 700, tokensOut: 50, tokens: 500, window: 2000, queued: 0 },
+		}
 		const show = (status: string) => (
 			<TooltipProvider>
 				<WorkerPanel overview={{ ...overview, status, nodes: [worker] }} />
@@ -73,7 +78,11 @@ describe("WorkerPanel", () => {
 		const { rerender } = render(show("running"))
 		expect(screen.getByText("25%")).toBeVisible()
 		expect(screen.getByTestId("context-tokens-count")).toHaveTextContent("500")
-		fireEvent.click(screen.getByText("chat:task.condenseContext"))
+		expect(screen.getByTitle("Local proxy")).toHaveTextContent("Local proxy")
+		expect(screen.getAllByText("reviewer")).toHaveLength(2)
+		expect(screen.getByText("↑ 700")).toBeVisible()
+		expect(screen.getByText("↓ 50")).toBeVisible()
+		fireEvent.click(screen.getByRole("button", { name: "chat:task.condenseContext" }))
 		const target = {
 			type: "orchestrationWorkerResponse",
 			taskId: "child",
@@ -91,7 +100,7 @@ describe("WorkerPanel", () => {
 		expect(screen.getByText("chat:approve.title")).toBeEnabled()
 		rerender(show("completed"))
 		expect(screen.queryByRole("textbox")).toBeNull()
-		expect(screen.queryByText("chat:task.condenseContext")).toBeNull()
+		expect(screen.queryByRole("button", { name: "chat:task.condenseContext" })).toBeNull()
 	})
 
 	it("keeps earlier work visible without exposing stale requests or actions", () => {
@@ -161,6 +170,29 @@ function showQuestion() {
 
 describe("worker conversation", () => {
 	beforeEach(() => vi.clearAllMocks())
+
+	it.each([
+		["proceed", "", { askResponse: "yesButtonClicked" }],
+		["proceed", "Try tests", { askResponse: "messageResponse", text: "Try tests" }],
+		["restart", "Use mocks", { workerAction: "restart", text: "Use mocks" }],
+	] as const)("handles a paused worker via %s with guidance '%s'", (action, text, expected) => {
+		const request = { ts: 72, ask: "mistake_limit_reached" as const, text: "Repeated tool" }
+		render(<WorkerPanel overview={{ ...overview, nodes: [{ ...question, request }] }} />)
+		expect(screen.getByText("Repeated tool")).toBeVisible()
+		const input = screen.getByRole("textbox")
+		fireEvent.change(input, { target: { value: text } })
+		fireEvent.click(screen.getByText("chat:workers." + action))
+		expect(vscode.postMessage).toHaveBeenCalledTimes(1)
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				...expected,
+				taskId: "child",
+				instanceId: "instance",
+				orchestrationNodeId: "b",
+				messageTs: 72,
+			}),
+		)
+	})
 
 	it("renders Markdown and sends a suggestion only once to the asking worker", () => {
 		showQuestion()
