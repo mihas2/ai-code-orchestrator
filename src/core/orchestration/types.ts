@@ -227,6 +227,8 @@ export interface ChildEvent {
 }
 export interface ExecutionHandle {
 	readonly pausedMs?: number
+	/** Time without progress, excluding pauses and blocking user prompts. */
+	readonly idleMs?: number
 	taskId: string
 	cancel(reason?: string): Promise<void>
 	dispose?(): Promise<void>
