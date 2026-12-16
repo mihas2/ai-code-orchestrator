@@ -226,6 +226,7 @@ export interface ChildEvent {
 	stderr?: string
 }
 export interface ExecutionHandle {
+	readonly pausedMs?: number
 	taskId: string
 	cancel(reason?: string): Promise<void>
 	dispose?(): Promise<void>
