@@ -79,6 +79,40 @@ describe("ChatRow - subtask links", () => {
 	})
 
 	describe("newTask tool", () => {
+		it("collapses a batch on approval even while it remains last and toggles only the brief", () => {
+			const message: ClineMessage = {
+				ts: 123,
+				type: "ask",
+				ask: "tool",
+				text: JSON.stringify({ tool: "newTask", mode: "code + reviewer", content: "**Check routes**" }),
+			}
+			mockCurrentTaskItem = undefined
+			mockClineMessages = [message]
+			const toggle = vi.fn()
+			const row = (answered: boolean, expanded = false) => (
+				<QueryClientProvider client={queryClient}>
+					<ChatRowContent
+						message={{ ...message, isAnswered: answered }}
+						isExpanded={expanded}
+						isLast
+						isStreaming={false}
+						onToggleExpand={toggle}
+					/>
+				</QueryClientProvider>
+			)
+			const { rerender } = render(row(false))
+			expect(screen.getByText("Check routes")).toBeVisible()
+			rerender(row(true))
+			expect(screen.queryByText("Check routes")).toBeNull()
+			fireEvent.click(screen.getByRole("button", { name: /code \+ reviewer/, expanded: false }))
+			expect(toggle).toHaveBeenCalledWith(123)
+			rerender(row(true, true))
+			expect(screen.getByText("Check routes")).toBeVisible()
+			fireEvent.click(screen.getByRole("button", { name: /code \+ reviewer/, expanded: true }))
+			expect(toggle).toHaveBeenCalledTimes(2)
+			expect(mockPostMessage).not.toHaveBeenCalled()
+		})
+
 		it("should display 'Go to subtask' link when currentTaskItem has childIds", () => {
 			const message = {
 				ts: Date.now(),
