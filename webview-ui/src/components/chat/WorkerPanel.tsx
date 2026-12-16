@@ -198,6 +198,9 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 	}
 	const limit = request.ask === "mistake_limit_reached"
 	const question = request.ask === "followup"
+	useEffect(() => {
+		if (question && node.context?.pause) setEditing(true)
+	}, [question, node.context?.pause])
 	// Worker snapshots arrive during sibling streaming. Keep the countdown stable between snapshots.
 	const data = useMemo(() => (question ? parseObject(text) : undefined), [question, text])
 	const suggestions = useMemo(
@@ -317,7 +320,9 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 	const [draft, setDraft] = useState("")
 	const context = node.context
 	const live = active && node.taskId && node.instanceId && ["running", "waiting"].includes(node.status)
-	const action = (workerAction: "condense" | "note") => {
+	const pause = live && context?.pause
+	const pauseLabel = t(pause ? "chat:workers.resumeWorker" : "chat:workers.pauseWorker")
+	const action = (workerAction: "condense" | "note" | "pause" | "resume") => {
 		if (!live || (workerAction === "note" && !draft.trim())) return
 		vscode.postMessage({
 			type: "orchestrationWorkerResponse",
@@ -329,6 +334,7 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 			text: workerAction === "note" ? draft.trim() : undefined,
 		})
 		if (workerAction === "note") setDraft("")
+		if (workerAction === "pause") setOpen(true)
 	}
 	const waiting = active && !!node.request
 	useEffect(() => {
@@ -349,7 +355,9 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 							: node.status === "canceled"
 								? "debug-stop"
 								: "clock"
-	const status = t("chat:workers.status." + node.status, { defaultValue: node.status })
+	const status = pause
+		? t(pause === "queued" ? "chat:workers.pausing" : "chat:workers.onPause")
+		: t("chat:workers.status." + node.status, { defaultValue: node.status })
 	return (
 		<div className="border-t border-vscode-panel-border">
 			<div className="flex items-center gap-1">
@@ -382,10 +390,23 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 									? "text-vscode-errorForeground"
 									: "text-vscode-descriptionForeground")
 						}>
-						<span aria-hidden className={"codicon codicon-" + icon} />
+						<span
+							aria-hidden
+							className={"codicon codicon-" + (pause === "paused" ? "debug-pause" : icon)}
+						/>
 						{status}
 					</span>
 				</button>
+				{live && (
+					<button
+						type="button"
+						className="cursor-pointer shrink-0 rounded p-1 hover:bg-vscode-toolbar-hoverBackground"
+						title={pauseLabel}
+						aria-label={pauseLabel + " · " + node.title}
+						onClick={() => action(pause ? "resume" : "pause")}>
+						<span aria-hidden className={"codicon codicon-" + (pause ? "debug-continue" : "debug-pause")} />
+					</button>
+				)}
 				{canStop && (
 					<button
 						type="button"
@@ -443,6 +464,18 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 							)}
 						</tbody>
 					</table>
+					{context?.condenseError && (
+						<div
+							role="alert"
+							className="my-1 select-text whitespace-pre-wrap break-words text-vscode-errorForeground">
+							{context.condenseError}
+						</div>
+					)}
+					{live && context?.condense === "queued" && (
+						<div role="status" className="text-xs">
+							{t("chat:workers.compressQueued")}
+						</div>
+					)}
 					{node.waitingFor?.map((title, i) => (
 						<div key={i} className="text-xs text-vscode-descriptionForeground">
 							<span aria-hidden className="codicon codicon-clock" /> {title}
@@ -516,7 +549,7 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 	const nodes = overview.nodes.filter((n) => !n.previous)
 	const previous = overview.nodes.filter((n) => n.previous)
 	const active = !["completed", "failed", "canceled"].includes(status)
-	const running = nodes.filter((n) => n.status === "running").length
+	const running = nodes.filter((n) => n.status === "running" && n.context?.pause !== "paused").length
 	const waiting = nodes.filter((n) => n.status === "waiting").length
 	const done = nodes.filter((n) => n.status === "integrated").length
 	const [collapsed, setCollapsed] = useState(false)
