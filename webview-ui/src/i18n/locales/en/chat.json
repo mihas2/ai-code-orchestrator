@@ -1,5 +1,10 @@
 {
 	"workers": {
+		"pauseWorker": "Pause",
+		"resumeWorker": "Resume",
+		"pausing": "Pausing",
+		"onPause": "Paused",
+		"compressQueued": "Compression queued until the current operation finishes.",
 		"model": "Model",
 		"profile": "Profile",
 		"paused": "Subtask paused",
