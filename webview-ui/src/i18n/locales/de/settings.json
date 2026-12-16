@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "Max. parallele Worker",
 			"maxDepth": "Max. Tiefe",
 			"maxReworkAttempts": "Max. Überarbeitungsversuche",
-			"timeoutMs": "Zeitüberschreitung (ms)",
+			"timeoutMs": "Zeitlimit bei Inaktivität der Teilaufgabe (ms)",
 			"maxRunTokens": "Max. Ausführungstokens",
 			"maxRunCost": "Max. Ausführungskosten",
 			"maxChildTokens": "Max. Tokens für Unteraufgaben",
