@@ -712,7 +712,7 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 
 export default function WorkerPanel({ overview }: { overview: WorkerOverview }) {
 	const { t } = useAppTranslation()
-	const { runId, limit, status } = overview
+	const { runId, limit, status, integration } = overview
 	const nodes = overview.nodes.filter((n) => !n.previous)
 	const previous = overview.nodes.filter((n) => n.previous)
 	const active = !["completed", "failed", "canceled"].includes(status)
@@ -722,8 +722,8 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 	const [collapsed, setCollapsed] = useState(false)
 	const requests = nodes.map((node) => node.request?.ts).join(",")
 	useEffect(() => {
-		if (waiting) setCollapsed(false)
-	}, [requests, waiting])
+		if (waiting || integration?.sequence !== undefined) setCollapsed(false)
+	}, [requests, waiting, integration?.sequence])
 	return (
 		<section className="mx-3 my-1 shrink-0 rounded border border-vscode-panel-border text-vscode-foreground">
 			<div className="flex items-center gap-2 px-2 py-1">
@@ -757,6 +757,49 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 				)}
 			</div>
 			<div hidden={collapsed} className="max-h-[48vh] overflow-y-auto px-2">
+				{active && integration && (
+					<div className="mb-2 rounded border border-vscode-editorWarning-foreground p-2" role="status">
+						<strong>{t("chat:workers.status.ready_to_integrate")}</strong>
+						{integration.conflict && (
+							<div className="text-vscode-errorForeground break-words">{integration.conflict}</div>
+						)}
+						<div className="my-1 max-h-24 overflow-auto text-xs">
+							{integration.files.map((file, i) => (
+								<div key={i} className="break-all">
+									{file}
+								</div>
+							))}
+						</div>
+						<div className="flex flex-wrap gap-2">
+							{integration.files.length > 0 && (
+								<button
+									type="button"
+									className="cursor-pointer rounded px-2 py-1 bg-vscode-button-secondaryBackground text-vscode-button-secondaryForeground"
+									onClick={() =>
+										vscode.postMessage({
+											type: "orchestrationPreviewIntegration",
+											orchestrationRunId: runId,
+											orchestrationSequence: integration.sequence,
+										})
+									}>
+									{t("chat:checkpoint.menu.viewDiff")}
+								</button>
+							)}
+							<button
+								type="button"
+								className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground"
+								onClick={() =>
+									vscode.postMessage({
+										type: "orchestrationApproveIntegration",
+										orchestrationRunId: runId,
+										orchestrationSequence: integration.sequence,
+									})
+								}>
+								{t("chat:approve.title")}
+							</button>
+						</div>
+					</div>
+				)}
 				{nodes.map((node) => (
 					<WorkerRow
 						key={[runId, node.id, node.instanceId].join(":")}
