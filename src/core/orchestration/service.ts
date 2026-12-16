@@ -900,9 +900,16 @@ export class OrchestrationService implements OrchestratorService {
 			s.pendingApproval === "plan"
 		)
 			return
-		// Shared workers write directly. There is no patch to approve or Git operation to run.
+		// Shared workers write directly. An isolated worker can also return just a report.
+		// In both cases there is no patch to approve or Git operation to run.
 		for (const node of s.nodes) {
-			if (node.workspaceMode !== "shared" || node.status !== "ready_to_integrate") continue
+			if (node.status !== "ready_to_integrate") continue
+			const reportOnly =
+				node.workspaceMode === "isolated" &&
+				node.outputContract?.status === "completed" &&
+				node.outputContract.filesChanged.length === 0 &&
+				node.artifactRefs.length === 0
+			if (node.workspaceMode !== "shared" && !reportOnly) continue
 			assertNodeTransition(node.status, "integrated")
 			node.status = "integrated"
 			node.timestamps.integrated = Date.now()
