@@ -289,6 +289,74 @@ describe("Independent orchestration workers", () => {
 		expect(workers[2].abortTask).toHaveBeenCalledOnce()
 	})
 
+	it("renews only the active worker deadline and times out after a full silent interval", async () => {
+		vi.useFakeTimers()
+		try {
+			const { provider, workers } = setup()
+			const service = await provider.getOrchestrationService()
+			await service.start(createInput(["a", "b"]))
+			await service.dispatch("run")
+			const [a, b] = workers
+			await vi.advanceTimersByTimeAsync(14000)
+			a.emit(AiCodeOrchestratorEventName.Message, {
+				action: "updated",
+				message: { type: "say", say: "text", partial: true },
+			})
+			await vi.advanceTimersByTimeAsync(1000)
+			expect(b.abortTask).toHaveBeenCalledOnce()
+			expect(a.abortTask).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(13000)
+			a.emit(AiCodeOrchestratorEventName.TaskTokenUsageUpdated, a.taskId)
+			await vi.advanceTimersByTimeAsync(14999)
+			expect(a.abortTask).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1)
+			expect(a.abortTask).toHaveBeenCalledOnce()
+			expect(a.listenerCount(AiCodeOrchestratorEventName.Message)).toBe(0)
+			expect(a.listenerCount(AiCodeOrchestratorEventName.TaskTokenUsageUpdated)).toBe(0)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+	it("waits for user guidance but still times out a silent command", async () => {
+		vi.useFakeTimers()
+		try {
+			const { provider, workers } = setup()
+			const service = await provider.getOrchestrationService()
+			await service.start(createInput(["a", "b"]))
+			await service.dispatch("run")
+			const [a, b] = workers
+			for (const worker of workers) {
+				Object.assign(worker, {
+					lastMessageTs: 10,
+					clineMessages: [
+						{ ts: 10, type: "ask", ask: worker === a ? "mistake_limit_reached" : "command_output" },
+					],
+				})
+				worker.options.onWorkerAsk!()
+			}
+			await vi.advanceTimersByTimeAsync(35000)
+			expect(a.abortTask).not.toHaveBeenCalled()
+			expect(b.abortTask).toHaveBeenCalledOnce()
+			Object.assign(a, { instanceId: "active", respondToWorkerAsk: () => true })
+			expect(
+				provider.respondToWorker({
+					type: "orchestrationWorkerResponse",
+					orchestrationRunId: "run",
+					orchestrationNodeId: "a",
+					taskId: a.taskId,
+					instanceId: "active",
+					messageTs: 10,
+					askResponse: "yesButtonClicked",
+				}),
+			).toBe(true)
+			await vi.advanceTimersByTimeAsync(14999)
+			expect(a.abortTask).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1)
+			expect(a.abortTask).toHaveBeenCalledOnce()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
 	it("starts sibling loops without touching the root, enforces capacity and keeps chat on the root", async () => {
 		const { provider, root, workers } = setup()
 		const service = await provider.getOrchestrationService()
