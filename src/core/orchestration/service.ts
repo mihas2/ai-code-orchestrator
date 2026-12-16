@@ -727,9 +727,15 @@ export class OrchestrationService implements OrchestratorService {
 		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		const timeoutMs = s.run.settingsSnapshot.timeoutMs
 		if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return
-		const timer = setTimeout(async () => {
+		const started = Date.now()
+		const check = async () => {
 			this.watchdogs.delete(workerKey(s.run.runId, n.nodeId))
 			if (n.status !== "running" || !s.run.activeNodeIds.includes(n.nodeId)) return
+			const remaining = timeoutMs - (Date.now() - started - (handle.pausedMs ?? 0))
+			if (remaining > 0) {
+				this.watchdogs.set(workerKey(s.run.runId, n.nodeId), setTimeout(check, Math.max(remaining, 100)))
+				return
+			}
 			try {
 				await handle.cancel("orchestration timeout")
 				if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
@@ -752,7 +758,8 @@ export class OrchestrationService implements OrchestratorService {
 				}
 				await this.persist(s)
 			}
-		}, timeoutMs)
+		}
+		const timer = setTimeout(check, timeoutMs)
 		this.watchdogs.set(workerKey(s.run.runId, n.nodeId), timer)
 	}
 	private clearWatchdog(nodeId: string) {
