@@ -26,6 +26,7 @@ type Slot = {
 	nodeId: string
 	// Tasks hold only a WeakRef to their provider. Keep this view alive through disposal.
 	view: ClineProvider
+	restart: (guidance?: string) => void
 }
 
 type Activity = WorkerOverview["nodes"][number]["activity"]
@@ -40,6 +41,7 @@ const visibleKinds = new Set([
 	"command_output",
 	"user_feedback",
 	"followup",
+	"mistake_limit_reached",
 	"use_mcp_server",
 ])
 
@@ -99,7 +101,8 @@ export function describeWorkers(
 				title: node.title,
 				objective: node.objective,
 				mode: node.mode,
-				model: node.route?.modelId,
+				model: task?.api?.getModel()?.id ?? node.route?.modelId,
+				profileName: node.profileName,
 				status:
 					node.status === "integrated" && node.outputContract?.status === "partial"
 						? "partial"
@@ -213,6 +216,21 @@ export class AgentRuntime implements OrchestrationExecutor {
 				continue
 			if (message.workerAction) {
 				if (message.askResponse || message.pauseWorkerAutoApproval || task.abort) return false
+				if (message.workerAction === "restart") {
+					const ask = task.clineMessages.at(-1)
+					if (
+						!this.pending.has(task) ||
+						!ask ||
+						ask.partial ||
+						ask.type !== "ask" ||
+						ask.ask !== "mistake_limit_reached" ||
+						ask.ts !== message.messageTs ||
+						task.lastMessageTs !== ask.ts
+					)
+						return false
+					slot.restart(message.text?.trim())
+					return true
+				}
 				if (!task.queueWorkerAction(message.workerAction, message.text)) return false
 				this.refresh()
 				return true
@@ -252,6 +270,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 		if (!root || root.taskId !== run.rootTaskId || root.abort)
 			throw new Error("Orchestration has no safe Task adapter: root task is not active")
 		const profile = await this.profile(node)
+		node.profileName = profile.name
 		const state = await this.host.getState()
 		const settings = run.settingsSnapshot
 		const workspace = await this.workspaces.allocate(
@@ -262,16 +281,49 @@ export class AgentRuntime implements OrchestrationExecutor {
 		)
 		node.workspaceMode = workspace.isolated ? "isolated" : "shared"
 		const release = () => this.workspaces.release(workspace.workerId, true)
-		let task: Task
-		const showAsk = () => {
-			if (!this.slots.has(task)) return
-			this.pending.add(task)
-			this.refresh()
+		// A fresh conversation keeps the node, its workspace, budget and watchdog.
+		let closed = false
+		let current: ExecutionHandle
+		let restarting: Promise<void> | undefined
+		const prior = { inputTokens: 0, outputTokens: 0, cost: 0 }
+		const attempt = node.attempt
+		const emit = (event: Omit<ChildEvent, "runId" | "nodeId" | "idempotencyKey" | "attempt">) => {
+			if (closed) return
+			void this.report({
+				...event,
+				runId: run.runId,
+				nodeId: node.nodeId,
+				attempt,
+				idempotencyKey: idempotencyKey + ":" + event.status,
+			}).catch((error) => this.host.log("[Orchestration] " + String(error)))
 		}
-		const answered = () => {
-			if (this.pending.delete(task)) this.refresh()
+		const fail = (code: string, error: unknown, usage?: ChildEvent["usage"]) =>
+			emit({
+				status: "failed",
+				usage,
+				error: { code, message: error instanceof Error ? error.message : String(error), recoverable: true },
+			})
+
+		const restart = (guidance?: string) => {
+			restarting = current
+				.cancel()
+				.then(() => {
+					if (!closed) current = launch(guidance)
+				})
+				.catch((error) => fail("worker_restart_failed", error, prior))
 		}
-		try {
+		const launch = (guidance?: string): ExecutionHandle => {
+			let settled = false
+			let stopped = false
+			let task: Task
+			const showAsk = () => {
+				if (!this.slots.has(task)) return
+				this.pending.add(task)
+				this.refresh()
+			}
+			const answered = () => {
+				if (this.pending.delete(task)) this.refresh()
+			}
 			if (this.host.getCurrentTask() !== root || root.abort || run.cancellationRequested)
 				throw new Error("Worker root is no longer active")
 			if (!workspace.isolated && workspace.reason && !this.warned) {
@@ -316,130 +368,137 @@ export class AgentRuntime implements OrchestrationExecutor {
 									).slice(0, 16000),
 							]
 						: []),
+					...(guidance ? ["Additional user guidance: " + guidance] : []),
 					RESULT_CONTRACT_INSTRUCTION,
 					"Edit files only in your assigned working directory. Leave artifactRefs empty.",
 				].join("\n\n"),
 			})
 			node.taskId = task.taskId
-			this.slots.set(task, { root, runId: run.runId, nodeId: node.nodeId, view })
+			this.slots.set(task, { root, runId: run.runId, nodeId: node.nodeId, view, restart })
 			this.refresh()
-		} catch (error) {
-			await release()
-			throw error
-		}
-
-		const attempt = node.attempt
-		let settled = false
-		let stopped = false
-		const emit = (event: Omit<ChildEvent, "runId" | "nodeId" | "idempotencyKey" | "attempt">) => {
-			if (stopped) return
-			void this.report({
-				...event,
-				runId: run.runId,
-				nodeId: node.nodeId,
-				attempt,
-				idempotencyKey: idempotencyKey + ":" + event.status,
-			}).catch((error) => this.host.log("[Orchestration] " + String(error)))
-		}
-		const fail = (code: string, error: unknown, usage?: ChildEvent["usage"]) =>
-			emit({
-				status: "failed",
-				usage,
-				error: { code, message: error instanceof Error ? error.message : String(error), recoverable: true },
-			})
-		const complete = async (_id: string, tokens: TokenUsage) => {
-			if (settled || stopped) return
-			settled = true
-			const usage = {
-				inputTokens: tokens.totalTokensIn ?? 0,
-				outputTokens: tokens.totalTokensOut ?? 0,
-				cost: tokens.totalCost,
-			}
-			let result
-			try {
-				result = extractResultContract({
-					completionMessages: task.clineMessages,
-					apiHistory: task.apiConversationHistory,
-					fileScopes: node.inputContract.fileScopes,
-					cwd: workspace.path,
-					persistTranscript: !!settings.persistTranscripts,
-					allowSupplementalReads: true,
-					usage,
-					route: node.route,
-				}).result
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error)
-				const code = message.startsWith("scope_violation:")
-					? "scope_violation"
-					: message.includes("result_contract_missing")
-						? "result_contract_unavailable"
-						: "result_contract_invalid"
-				fail(code, error, usage)
-				return
-			}
-			try {
-				const artifacts =
-					workspace.isolated && result.status === "completed"
-						? await this.workspaces.capture(workspace.workerId, node.inputContract.fileScopes)
-						: []
-				if (workspace.isolated && result.status === "completed") {
-					const filesChanged = artifacts.flatMap((a) => a.changedFiles ?? [])
-					if (!filesChanged.length && result.filesChanged.length)
-						throw new Error("Worker reported changes but the Git tree is unchanged")
-					result = { ...result, filesChanged, artifactRefs: artifacts.map((a) => a.ref) }
+			const complete = async (_id: string, tokens: TokenUsage) => {
+				if (settled || stopped) return
+				settled = true
+				const usage = {
+					inputTokens: prior.inputTokens + (tokens.totalTokensIn ?? 0),
+					outputTokens: prior.outputTokens + (tokens.totalTokensOut ?? 0),
+					cost: prior.cost + (tokens.totalCost ?? 0),
 				}
-				emit({ status: "integrated", result, artifacts, usage })
-			} catch (error) {
-				fail("artifact_capture_failed", error, usage)
-			}
-		}
-		const aborted = () => {
-			if (settled || stopped) return
-			settled = true
-			emit({
-				status: "canceled",
-				error: { code: "child_canceled", message: "Child task canceled", recoverable: true },
-			})
-		}
-		const detach = () => {
-			stopped = true
-			task.off(Events.TaskCompleted, complete)
-			task.off(Events.TaskAborted, aborted)
-			task.off(Events.TaskAskResponded, answered)
-			if (this.snapshot?.run.runId === run.runId) {
-				this.recent.set(node.nodeId, recentActivity(task))
-				this.contexts.set(node.nodeId, task.workerContext)
-			}
-			this.slots.delete(task)
-			this.pending.delete(task)
-			this.refresh()
-		}
-		task.on(Events.TaskCompleted, complete)
-		task.on(Events.TaskAborted, aborted)
-		task.on(Events.TaskAskResponded, answered)
-		// Subscribe before the first instruction. A fast worker may finish during dispatch.
-		void task.runWorker().then(
-			() => {
-				if (!settled) fail("worker_incomplete", "Worker exited without a result")
-			},
-			(error) => {
-				if (!settled) fail("worker_failed", error)
-			},
-		)
-		return {
-			taskId: task.taskId,
-			workspacePath: workspace.path,
-			cancel: async () => {
-				if (stopped) return
-				detach()
-				await task.abortTask(true)
-			},
-			dispose: async () => {
+				let result
 				try {
+					result = extractResultContract({
+						completionMessages: task.clineMessages,
+						apiHistory: task.apiConversationHistory,
+						fileScopes: node.inputContract.fileScopes,
+						cwd: workspace.path,
+						persistTranscript: !!settings.persistTranscripts,
+						allowSupplementalReads: true,
+						usage,
+						route: node.route,
+					}).result
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error)
+					const code = message.startsWith("scope_violation:")
+						? "scope_violation"
+						: message.includes("result_contract_missing")
+							? "result_contract_unavailable"
+							: "result_contract_invalid"
+					fail(code, error, usage)
+					return
+				}
+				try {
+					const artifacts =
+						workspace.isolated && result.status === "completed"
+							? await this.workspaces.capture(workspace.workerId, node.inputContract.fileScopes)
+							: []
+					if (workspace.isolated && result.status === "completed") {
+						const filesChanged = artifacts.flatMap((a) => a.changedFiles ?? [])
+						if (!filesChanged.length && result.filesChanged.length)
+							throw new Error("Worker reported changes but the Git tree is unchanged")
+						result = { ...result, filesChanged, artifactRefs: artifacts.map((a) => a.ref) }
+					}
+					emit({ status: "integrated", result, artifacts, usage })
+				} catch (error) {
+					fail("artifact_capture_failed", error, usage)
+				}
+			}
+			const aborted = () => {
+				if (settled || stopped) return
+				settled = true
+				emit({
+					status: "canceled",
+					error: { code: "child_canceled", message: "Child task canceled", recoverable: true },
+				})
+			}
+			const detach = () => {
+				stopped = true
+				task.off(Events.TaskCompleted, complete)
+				task.off(Events.TaskAborted, aborted)
+				task.off(Events.TaskAskResponded, answered)
+				if (this.snapshot?.run.runId === run.runId) {
+					this.recent.set(node.nodeId, recentActivity(task))
+					this.contexts.set(node.nodeId, task.workerContext)
+				}
+				this.slots.delete(task)
+				this.pending.delete(task)
+				this.refresh()
+			}
+			task.on(Events.TaskCompleted, complete)
+			task.on(Events.TaskAborted, aborted)
+			task.on(Events.TaskAskResponded, answered)
+			// Subscribe before the first instruction. A fast worker may finish during dispatch.
+			void task.runWorker().then(
+				() => {
+					if (!settled && !stopped) fail("worker_incomplete", "Worker exited without a result")
+				},
+				(error) => {
+					if (!settled && !stopped) fail("worker_failed", error)
+				},
+			)
+
+			return {
+				taskId: task.taskId,
+				cancel: async () => {
+					if (stopped) return
+					detach()
+					if (!closed) {
+						const usage = task.getTokenUsage()
+						prior.inputTokens += usage.totalTokensIn ?? 0
+						prior.outputTokens += usage.totalTokensOut ?? 0
+						prior.cost += usage.totalCost ?? 0
+					}
+					await task.abortTask(true)
+				},
+				dispose: async () => {
 					if (!stopped) {
 						detach()
 						if (!task.abort) task.dispose()
 					}
+				},
+			}
+		}
+
+		try {
+			current = launch()
+		} catch (error) {
+			await release()
+			throw error
+		}
+		return {
+			get taskId() {
+				return current.taskId
+			},
+			workspacePath: workspace.path,
+			cancel: async () => {
+				closed = true
+				await current.cancel()
+				await restarting
+			},
+			dispose: async () => {
+				closed = true
+				try {
+					await restarting
+					await current.dispose?.()
 				} finally {
 					await release()
 				}
