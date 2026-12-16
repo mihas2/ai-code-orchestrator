@@ -244,6 +244,7 @@ export interface WorkerOverview {
 		objective: string
 		mode: string
 		model?: string
+		profileName?: string
 		status: string
 		taskId?: string
 		instanceId?: string
@@ -251,6 +252,8 @@ export interface WorkerOverview {
 			tokens: number
 			window: number
 			maxOutput?: number
+			tokensIn?: number
+			tokensOut?: number
 			condense?: "queued" | "running"
 			queued: number
 		}
@@ -646,7 +649,7 @@ export interface WebviewMessage {
 	requestId?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
-	workerAction?: "note" | "condense"
+	workerAction?: "note" | "condense" | "restart"
 	pauseWorkerAutoApproval?: boolean
 	executionId?: string // STOP-004: Terminal operation execution identity
 	messageTs?: number
