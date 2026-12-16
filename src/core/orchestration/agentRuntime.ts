@@ -217,7 +217,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 			if (message.workerAction) {
 				if (message.askResponse || message.pauseWorkerAutoApproval || task.abort) return false
 				if (message.workerAction === "restart") {
-					const ask = task.clineMessages.at(-1)
+					const ask = task.clineMessages.find((m) => m.ts === task.lastMessageTs && m.type === "ask")
 					if (
 						!this.pending.has(task) ||
 						!ask ||
@@ -237,7 +237,10 @@ export class AgentRuntime implements OrchestrationExecutor {
 			}
 			if (!this.pending.has(task) || typeof message.messageTs !== "number") return false
 			if (message.pauseWorkerAutoApproval) {
-				if (task.lastMessageTs !== message.messageTs || task.clineMessages.at(-1)?.ask !== "followup")
+				if (
+					task.lastMessageTs !== message.messageTs ||
+					task.clineMessages.find((m) => m.ts === message.messageTs)?.ask !== "followup"
+				)
 					return false
 				task.cancelAutoApprovalTimeout()
 				return true
@@ -284,6 +287,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 		// A fresh conversation keeps the node, its workspace, budget and watchdog.
 		let closed = false
 		let current: ExecutionHandle
+		let previousPausedMs = 0
 		let restarting: Promise<void> | undefined
 		const prior = { inputTokens: 0, outputTokens: 0, cost: 0 }
 		const attempt = node.attempt
@@ -305,6 +309,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 			})
 
 		const restart = (guidance?: string) => {
+			previousPausedMs += current.pausedMs ?? 0
 			restarting = current
 				.cancel()
 				.then(() => {
@@ -458,6 +463,9 @@ export class AgentRuntime implements OrchestrationExecutor {
 
 			return {
 				taskId: task.taskId,
+				get pausedMs() {
+					return task.workerPausedMs
+				},
 				cancel: async () => {
 					if (stopped) return
 					detach()
@@ -485,6 +493,9 @@ export class AgentRuntime implements OrchestrationExecutor {
 			throw error
 		}
 		return {
+			get pausedMs() {
+				return previousPausedMs + (current.pausedMs ?? 0)
+			},
 			get taskId() {
 				return current.taskId
 			},
