@@ -2067,8 +2067,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	get workerContext() {
 		if (!this.workerPermissions) return undefined
 		const { id, info } = this.api.getModel()
+		const usage = this.getTokenUsage()
 		return {
-			tokens: this.getTokenUsage().contextTokens ?? 0,
+			tokens: usage.contextTokens ?? 0,
+			tokensIn: usage.totalTokensIn ?? 0,
+			tokensOut: usage.totalTokensOut ?? 0,
 			window: info.contextWindow,
 			maxOutput: getModelMaxOutputTokens({ modelId: id, model: info, settings: this.apiConfiguration }),
 			condense: this.workerCondense,
