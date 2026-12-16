@@ -255,6 +255,8 @@ export interface WorkerOverview {
 			tokensIn?: number
 			tokensOut?: number
 			condense?: "queued" | "running"
+			condenseError?: string
+			pause?: "queued" | "paused"
 			queued: number
 		}
 		previous?: boolean
@@ -649,7 +651,7 @@ export interface WebviewMessage {
 	requestId?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
-	workerAction?: "note" | "condense" | "restart"
+	workerAction?: "note" | "condense" | "restart" | "pause" | "resume"
 	pauseWorkerAutoApproval?: boolean
 	executionId?: string // STOP-004: Terminal operation execution identity
 	messageTs?: number
