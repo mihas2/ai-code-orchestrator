@@ -36,6 +36,7 @@ import * as vscode from "vscode"
 
 import type { GlobalState, ProviderSettings } from "@ai-code-orchestrator/types"
 
+import * as condenseApi from "../../condense"
 import { Task } from "../Task"
 import { OrchestrationService } from "../../orchestration/service"
 import { GlobalStateOrchestrationPersistence } from "../../orchestration/persistence"
@@ -202,6 +203,7 @@ function createChildTaskWithControlledApi(chunkSequences: ApiStreamChunk[][], wo
 		parentTask: planner ? undefined : ({ taskId: "parent-1", workspacePath: "/mock/workspace/path" } as any),
 		taskId: planner ? "planner-1" : "child-1",
 		startTask: false,
+		onWorkerAsk: worker ? vi.fn() : undefined,
 		workerPermissions: worker ? { allowWorkerCommands: false, allowWorkerMcp: false } : undefined,
 	})
 
@@ -236,6 +238,89 @@ describe("Child delegation - real API request count through the real Task loop (
 		vi.restoreAllMocks()
 	})
 
+	it("compresses while waiting for repetition guidance without consuming the ask or pending results", async () => {
+		const { child } = createChildTaskWithControlledApi([], true)
+		vi.mocked(child.ask).mockRestore()
+		vi.spyOn(child as any, "getSystemPrompt").mockResolvedValue("system")
+		vi.spyOn(child as any, "saveApiConversationHistory").mockResolvedValue(true)
+		child.apiConversationHistory = [
+			{ role: "user", content: "start" },
+			{ role: "assistant", content: "analysis" },
+			{ role: "user", content: "continue" },
+			{ role: "assistant", content: [{ type: "tool_use", id: "tool1", name: "read_file", input: {} }] },
+		]
+		child.userMessageContent = [{ type: "tool_result", tool_use_id: "tool1", content: "file" }]
+		const tail = child.apiConversationHistory.at(-1)
+		const summary = vi
+			.spyOn(condenseApi, "summarizeConversation")
+			.mockRejectedValueOnce(new Error("provider unavailable"))
+			.mockResolvedValueOnce({
+				messages: [{ role: "user", content: "short", isSummary: true }],
+				cost: 0,
+				summary: "short",
+				newContextTokens: 32,
+				condenseId: "sum",
+			})
+		const answer = child.ask("mistake_limit_reached", "Loop")
+		await vi.waitFor(() => expect(child.clineMessages.at(-1)?.ask).toBe("mistake_limit_reached"))
+		const ts = child.lastMessageTs!
+		expect(child.queueWorkerAction("condense")).toBe(true)
+		await vi.waitFor(() => expect(child.workerContext?.condenseError).toContain("provider unavailable"), {
+			timeout: 4000,
+		})
+		expect(child.lastMessageTs).toBe(ts)
+		expect(child.queueWorkerAction("condense")).toBe(true)
+		await vi.waitFor(() => expect(child.workerContext?.condenseError).toBeUndefined())
+		expect(summary).toHaveBeenCalledTimes(2)
+		expect(summary.mock.calls[1][0].messages).toHaveLength(3)
+		expect(child.apiConversationHistory.at(-1)).toEqual(tail)
+		expect(child.userMessageContent).toHaveLength(1)
+		expect(child.respondToWorkerAsk(ts, "messageResponse", "Change approach")).toBe(true)
+		await expect(answer).resolves.toMatchObject({ text: "Change approach" })
+	})
+	it("stops a paused worker without dispatching a request", async () => {
+		const { child, attemptApiRequestSpy } = createChildTaskWithControlledApi([], true)
+		child.queueWorkerAction("pause")
+		const gate = child.waitForWorkerResume()
+		expect(child.workerContext?.pause).toBe("paused")
+		await child.abortTask(true)
+		await gate
+		expect(child.queueWorkerAction("resume")).toBe(false)
+		expect(attemptApiRequestSpy).not.toHaveBeenCalled()
+	})
+
+	it("honors pause and compression before dispatch and delivers guidance once on resume", async () => {
+		const result = JSON.stringify({
+			contractVersion: 1,
+			status: "completed",
+			summary: "Done",
+			filesRead: [],
+			filesChanged: [],
+			artifactRefs: [],
+			tests: [],
+			assumptions: [],
+			risks: [],
+			openQuestions: [],
+			nextActions: [],
+			findings: [],
+		})
+		const { child, attemptApiRequestSpy } = createChildTaskWithControlledApi(
+			[[toolCallChunk("a", "attempt_completion", { result })]],
+			true,
+		)
+		const condense = vi.spyOn(child, "condenseContext").mockResolvedValue()
+		expect(child.queueWorkerAction("pause")).toBe(true)
+		const done = (child as any).initiateTaskLoop([{ type: "text", text: "Review" }])
+		await vi.waitFor(() => expect(child.workerContext?.pause).toBe("paused"), { timeout: 4000 })
+		expect(child.queueWorkerAction("note", "Review tests")).toBe(true)
+		expect(child.queueWorkerAction("condense")).toBe(true)
+		await vi.waitFor(() => expect(condense).toHaveBeenCalledOnce())
+		expect(attemptApiRequestSpy).not.toHaveBeenCalled()
+		expect(child.queueWorkerAction("resume")).toBe(true)
+		await done
+		expect(attemptApiRequestSpy).toHaveBeenCalledOnce()
+		expect(JSON.stringify(child.apiConversationHistory).match(/Review tests/g)).toHaveLength(1)
+	})
 	it("delivers a late clarification once and condenses only between worker requests", async () => {
 		const result = JSON.stringify({
 			contractVersion: 1,
