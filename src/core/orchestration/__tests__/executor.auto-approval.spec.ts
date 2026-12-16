@@ -289,6 +289,33 @@ describe("Independent orchestration workers", () => {
 		expect(workers[2].abortTask).toHaveBeenCalledOnce()
 	})
 
+	it("retains structured todo lists and bounded diff previews in worker activity", async () => {
+		const { provider, workers } = setup()
+		const service = await provider.getOrchestrationService()
+		await service.start(createInput(["a"]))
+		await service.dispatch("run")
+		const todos = Array.from({ length: 120 }, (_, i) => ({
+			id: String(i),
+			content: "Review report column " + i,
+			status: "pending",
+		}))
+		Object.assign(workers[0], {
+			clineMessages: [
+				{ ts: 1, type: "say", say: "text", text: "objective" },
+				...[
+					{ tool: "updateTodoList", todos },
+					{ tool: "appliedDiff", path: "a.ts", diff: "@@ -1 +1 @@\n" + "+line\n".repeat(2000) },
+				].map((tool, i) => ({ ts: i + 2, type: "ask", ask: "tool", text: JSON.stringify(tool) })),
+			],
+		})
+		const rows = provider
+			.getWorkerOverview()!
+			.nodes[0].activity.map((row) => JSON.parse(typeof row === "string" ? row : row.text))
+		expect(rows[0].todos).toEqual(todos)
+		expect(rows[1].diff).toMatch(/^@@.*[\s\S]*…$/)
+		expect(JSON.stringify(rows[1]).length).toBeLessThanOrEqual(6000)
+		await service.cancel("run", "root")
+	})
 	it("renews only the active worker deadline and times out after a full silent interval", async () => {
 		vi.useFakeTimers()
 		try {
