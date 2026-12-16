@@ -861,33 +861,52 @@ export const ChatRowContent = ({
 				)
 				const isFollowedBySubtaskResult = childTaskId !== undefined && hasResultRow
 
+				// Keep the full brief visible until approval, including while it streams.
+				// A running batch may leave this ask as the last row for a long time.
+				const pending = message.partial || (isLast && !message.isAnswered && !childTaskId)
 				return (
 					<>
-						<div style={headerStyle}>
-							<Split className="size-4" />
-							<span style={{ fontWeight: "bold" }}>
-								<Trans
-									i18nKey="chat:subtasks.wantsToCreate"
-									components={{ code: <code>{tool.mode}</code> }}
-									values={{ mode: tool.mode }}
-								/>
-							</span>
-						</div>
-						<div className="border-l border-muted-foreground/80 ml-2 pl-4 pb-1">
-							<Markdown markdown={tool.content} partial={message.partial} />
-							<div>
-								{childTaskId && !isFollowedBySubtaskResult && (
-									<button
-										className="cursor-pointer flex gap-1 items-center mt-2 text-vscode-descriptionForeground hover:text-vscode-descriptionForeground hover:underline font-normal"
-										onClick={() =>
-											vscode.postMessage({ type: "showTaskWithId", text: childTaskId })
-										}>
-										{t("chat:subtasks.goToSubtask")}
-										<ArrowRight className="size-3" />
-									</button>
-								)}
+						{pending ? (
+							<div style={headerStyle}>
+								<Split className="size-4" />
+								<span style={{ fontWeight: "bold" }}>
+									<Trans
+										i18nKey="chat:subtasks.wantsToCreate"
+										components={{ code: <code>{tool.mode}</code> }}
+										values={{ mode: tool.mode }}
+									/>
+								</span>
 							</div>
-						</div>
+						) : (
+							<button
+								type="button"
+								aria-expanded={isExpanded}
+								onClick={handleToggleExpand}
+								className="flex items-center gap-2 w-full min-w-0 text-left cursor-pointer hover:text-vscode-textLink-foreground">
+								<span
+									aria-hidden
+									className={"codicon codicon-chevron-" + (isExpanded ? "down" : "right")}
+								/>
+								<Split className="size-4 shrink-0" />
+								<span className="font-semibold">{t("chat:subtasks.newTaskContent")}</span>
+								<span className="truncate text-vscode-descriptionForeground" title={tool.mode}>
+									{tool.mode}
+								</span>
+							</button>
+						)}
+						{(pending || isExpanded) && (
+							<div className="border-l border-muted-foreground/80 ml-2 pl-4 pb-1 mt-2">
+								<Markdown markdown={tool.content} partial={message.partial} />
+							</div>
+						)}
+						{childTaskId && !isFollowedBySubtaskResult && (
+							<button
+								className="cursor-pointer flex gap-1 items-center mt-2 text-vscode-descriptionForeground hover:text-vscode-descriptionForeground hover:underline font-normal"
+								onClick={() => vscode.postMessage({ type: "showTaskWithId", text: childTaskId })}>
+								{t("chat:subtasks.goToSubtask")}
+								<ArrowRight className="size-3" />
+							</button>
+						)}
 					</>
 				)
 			case "finishTask":
