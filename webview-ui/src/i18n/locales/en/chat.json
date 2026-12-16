@@ -1,5 +1,10 @@
 {
 	"workers": {
+		"model": "Model",
+		"profile": "Profile",
+		"paused": "Subtask paused",
+		"restart": "New subtask",
+		"restartHint": "You can add guidance for either option. A new subtask starts the same assignment with a fresh context and keeps existing file edits.",
 		"title": "Subtasks",
 		"running": "Running {{running}}/{{limit}}",
 		"done": "Done {{done}}/{{total}}",
