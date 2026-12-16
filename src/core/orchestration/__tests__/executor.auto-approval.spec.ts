@@ -245,6 +245,50 @@ describe("Independent orchestration workers", () => {
 		expect(workers).toHaveLength(0)
 		expect(root.finishOrchestration).not.toHaveBeenCalled()
 	})
+	it("replaces only the paused conversation and rejects stale restart clicks", async () => {
+		const { provider, root, workers } = setup()
+		const service = await provider.getOrchestrationService()
+		await service.start(createInput(["a", "b"]))
+		await service.dispatch("run")
+		const [a, b] = workers
+		Object.assign(a, {
+			instanceId: "original",
+			lastMessageTs: 15,
+			getTokenUsage: () => ({ totalTokensIn: 30 }),
+			clineMessages: [{ ts: 15, type: "ask", ask: "mistake_limit_reached", text: "Repeated call" }],
+		})
+		const restart = {
+			type: "orchestrationWorkerResponse" as const,
+			orchestrationRunId: "run",
+			orchestrationNodeId: "a",
+			taskId: a.taskId,
+			instanceId: "original",
+			messageTs: 15,
+			workerAction: "restart" as const,
+			text: "Try another file",
+		}
+		expect(provider.respondToWorker(restart)).toBe(false)
+		a.options.onWorkerAsk!()
+		expect(provider.getWorkerOverview()?.nodes[0]).toMatchObject({
+			status: "waiting",
+			model: "default-model",
+			profileName: "default",
+		})
+		expect(provider.respondToWorker({ ...restart, messageTs: 14 })).toBe(false)
+		expect(provider.respondToWorker(restart)).toBe(true)
+		expect(provider.respondToWorker(restart)).toBe(false)
+		await vi.waitFor(() => expect(workers).toHaveLength(3))
+		expect(workers[2].options.workspacePath).toBe(a.options.workspacePath)
+		expect(workers[2].options.task).toContain("Try another file")
+		expect(workers[2].options.task).not.toContain("Repeated call")
+		expect(a.abortTask).toHaveBeenCalledOnce()
+		expect(b.abortTask).not.toHaveBeenCalled()
+		expect(provider.getChatTask()).toBe(root)
+		expect(provider.getWorkerOverview()?.nodes[0].taskId).toBe(workers[2].taskId)
+		await service.cancel("run", "root")
+		expect(workers[2].abortTask).toHaveBeenCalledOnce()
+	})
+
 	it("starts sibling loops without touching the root, enforces capacity and keeps chat on the root", async () => {
 		const { provider, root, workers } = setup()
 		const service = await provider.getOrchestrationService()
@@ -458,6 +502,8 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 			const question = JSON.stringify({ question: "Which test?", suggest: [{ answer: "Unit" }] })
 			const reply = await this.ask("followup", question, false)
 			answers.push(this.taskId + reply.text)
+			const decision = await this.ask("mistake_limit_reached", "Repeated call")
+			expect(decision.response).toBe("yesButtonClicked")
 		}
 		await attemptCompletionTool.execute(
 			{
@@ -542,6 +588,9 @@ it("runs two real Task loops with concurrent manual requests and distinct respon
 			}),
 		).toBe(true)
 		await vi.waitFor(() => expect(answers[1]).toBe(first.taskId! + "Integration"))
+		await vi.waitFor(() => expect(host.getWorkerOverview()?.nodes[1].request?.ask).toBe("mistake_limit_reached"))
+		const paused = host.getWorkerOverview()!.nodes[1]
+		expect(host.respondToWorker(answer(paused, "yesButtonClicked"))).toBe(true)
 		expect(host.respondToWorker(answer(second, "noButtonClicked"))).toBe(true)
 		await vi.waitFor(() => expect(answers[2]).toBe(second.taskId! + "noButtonClicked"), { timeout: 3000 })
 		await vi.waitFor(() => expect(host.getChatTask()).toBe(root))
