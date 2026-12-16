@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "Maksymalna liczba równoległych wykonawców",
 			"maxDepth": "Maksymalna głębokość",
 			"maxReworkAttempts": "Maksymalna liczba poprawek",
-			"timeoutMs": "Limit czasu (ms)",
+			"timeoutMs": "Limit czasu bezczynności podzadania (ms)",
 			"maxRunTokens": "Maksymalna liczba tokenów wykonania",
 			"maxRunCost": "Maksymalny koszt wykonania",
 			"maxChildTokens": "Maksymalna liczba tokenów zadania podrzędnego",
