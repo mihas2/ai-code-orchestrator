@@ -731,19 +731,28 @@ export class OrchestrationService implements OrchestratorService {
 		const check = async () => {
 			this.watchdogs.delete(workerKey(s.run.runId, n.nodeId))
 			if (n.status !== "running" || !s.run.activeNodeIds.includes(n.nodeId)) return
-			const remaining = timeoutMs - (Date.now() - started - (handle.pausedMs ?? 0))
+			if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
+			const idleMs = handle.idleMs ?? Date.now() - started - (handle.pausedMs ?? 0)
+			const remaining = timeoutMs - idleMs
 			if (remaining > 0) {
 				this.watchdogs.set(workerKey(s.run.runId, n.nodeId), setTimeout(check, Math.max(remaining, 100)))
 				return
 			}
 			try {
+				console.warn("[Orchestration] Worker inactivity timeout", {
+					runId: s.run.runId,
+					nodeId: n.nodeId,
+					taskId: handle.taskId,
+					idleMs,
+					timeoutMs,
+				})
 				await handle.cancel("orchestration timeout")
 				if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
 				await handle.dispose?.()
 				this.handles.delete(workerKey(s.run.runId, n.nodeId))
 				await this.failNode(s, n, {
 					code: "timeout",
-					message: `Node produced no child event within ${timeoutMs}ms`,
+					message: `Worker stopped after ${timeoutMs} ms without activity`,
 					recoverable: true,
 				})
 				this.blockFailedDependencies(s)
