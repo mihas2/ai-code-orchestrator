@@ -850,6 +850,10 @@ async function presentAssistantMessageCore(cline: Task): Promise<void> {
 
 					// Check for identical consecutive tool calls.
 					if (!block.partial) {
+						if (cline.workerPermissions) {
+							await cline.waitForWorkerResume()
+							if (cline.abort) break
+						}
 						// Use the detector to check for repetition, passing the ToolUse
 						// block directly.
 						const repetitionCheck = cline.toolRepetitionDetector.check(block)
