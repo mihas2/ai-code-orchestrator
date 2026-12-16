@@ -238,6 +238,7 @@ export interface WorkerOverview {
 	status: string
 	limit: number
 	needsPlanApproval: boolean
+	integration?: { sequence: number; files: string[]; conflict?: string }
 	nodes: Array<{
 		id: string
 		title: string
@@ -592,6 +593,7 @@ export interface WebviewMessage {
 		| "orchestrationOpenTask"
 		| "orchestrationViewDiff"
 		| "orchestrationApprovePlan"
+		| "orchestrationPreviewIntegration"
 		| "orchestrationApproveIntegration"
 		| "updateOrchestrationSettings"
 	text?: string
@@ -602,6 +604,7 @@ export interface WebviewMessage {
 	role?: string
 	roleAssignment?: import("./orchestration.js").RoleAssignments["roles"][string]
 	orchestrationRunId?: string
+	orchestrationSequence?: number
 	orchestrationNodeId?: string
 	taskId?: string
 	instanceId?: string
