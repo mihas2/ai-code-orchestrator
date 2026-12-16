@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "अधिकतम समानांतर वर्कर",
 			"maxDepth": "अधिकतम गहराई",
 			"maxReworkAttempts": "पुनःकार्य के अधिकतम प्रयास",
-			"timeoutMs": "समय-सीमा (मि.से.)",
+			"timeoutMs": "उपकार्य की निष्क्रियता की समय सीमा (मि.से.)",
 			"maxRunTokens": "रन के अधिकतम टोकन",
 			"maxRunCost": "रन की अधिकतम लागत",
 			"maxChildTokens": "चाइल्ड के अधिकतम टोकन",
