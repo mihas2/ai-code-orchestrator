@@ -604,6 +604,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 		case "orchestrationRetry":
 		case "orchestrationReview":
 		case "orchestrationApprovePlan":
+		case "orchestrationPreviewIntegration":
 		case "orchestrationApproveIntegration": {
 			const runId = message.orchestrationRunId
 			if (!runId) throw new Error("Orchestration run id is required")
@@ -636,8 +637,45 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 				case "orchestrationApprovePlan":
 					await service.approvePlan(runId)
 					break
-				case "orchestrationApproveIntegration":
-					await service.approveIntegration(runId, rootTaskId)
+				case "orchestrationPreviewIntegration":
+				case "orchestrationApproveIntegration": {
+					const snapshot = await service.getSnapshot(runId)
+					const sequence = message.orchestrationSequence
+					if (
+						snapshot.run.rootTaskId !== rootTaskId ||
+						snapshot.pendingApproval !== "integration" ||
+						sequence === undefined ||
+						sequence !== snapshot.run.eventSequence ||
+						provider.getWorkerOverview()?.runId !== runId
+					) {
+						await provider.postStateToWebviewWithoutTaskHistory()
+						break
+					}
+					try {
+						if (message.type === "orchestrationApproveIntegration") {
+							await service.approveIntegration(runId, rootTaskId, sequence)
+							break
+						}
+						const refs = new Set(
+							snapshot.nodes
+								.filter((n) => n.status === "ready_to_integrate")
+								.flatMap((n) => n.artifactRefs),
+						)
+						const artifacts = (snapshot.artifacts ?? []).filter((a) => refs.has(a.ref))
+						const { GitIntegrationAdapter } = await import("../orchestration/integrationAdapter")
+						const integration = new GitIntegrationAdapter(provider.cwd)
+						const content = (await Promise.all(artifacts.map((a) => integration.preview(a)))).join("\n")
+						if (snapshot.run.eventSequence === sequence && provider.getCurrentTask() === currentTask) {
+							await vscode.window.showTextDocument(
+								await vscode.workspace.openTextDocument({ content, language: "diff" }),
+								{ preview: true },
+							)
+						}
+					} catch (error) {
+						void vscode.window.showErrorMessage(String(error))
+					}
+					break
+				}
 			}
 			await provider.postMessageToWebview({
 				type: "orchestrationSnapshot",
