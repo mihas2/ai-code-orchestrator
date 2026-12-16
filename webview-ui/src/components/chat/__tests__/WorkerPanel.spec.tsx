@@ -44,6 +44,31 @@ const overview: WorkerOverview = {
 describe("WorkerPanel", () => {
 	beforeEach(() => vi.clearAllMocks())
 
+	it("keeps a dismissed approval actionable and scopes preview and approval to the displayed batch", () => {
+		const pending = {
+			...overview,
+			nodes: [{ ...overview.nodes[0], status: "ready_to_integrate" }],
+			integration: { sequence: 42, files: ["columns.go"], conflict: "Index changed" },
+		}
+		const { rerender } = render(<WorkerPanel overview={pending} />)
+		expect(screen.getByText("columns.go")).toBeVisible()
+		expect(screen.getByText("Index changed")).toBeVisible()
+		fireEvent.click(screen.getByText("chat:checkpoint.menu.viewDiff"))
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "orchestrationPreviewIntegration",
+			orchestrationRunId: "run",
+			orchestrationSequence: 42,
+		})
+		fireEvent.click(screen.getByText("chat:approve.title"))
+		expect(vscode.postMessage).toHaveBeenCalledWith({
+			type: "orchestrationApproveIntegration",
+			orchestrationRunId: "run",
+			orchestrationSequence: 42,
+		})
+		rerender(<WorkerPanel overview={{ ...pending, status: "canceled" }} />)
+		expect(screen.queryByText("chat:approve.title")).toBeNull()
+	})
+
 	it("expands siblings independently without navigation, and scopes decisions to the visible request", () => {
 		render(<WorkerPanel overview={overview} />)
 		expect(screen.queryByText("Checking routes")).toBeNull()
