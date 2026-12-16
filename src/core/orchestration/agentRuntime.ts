@@ -1,3 +1,4 @@
+import * as path from "node:path"
 import * as vscode from "vscode"
 import {
 	AiCodeOrchestratorEventName as Events,
@@ -127,13 +128,31 @@ function recentActivity(task: Task, skipTs?: number): Activity {
 }
 
 export function describeWorkers(
-	{ run, nodes }: OrchestrationSnapshot,
+	{ run, nodes, pendingApproval, conflicts, artifacts }: OrchestrationSnapshot,
 	live: ReadonlyMap<string, Task> = new Map(),
 	pending: ReadonlySet<Task> = new Set(),
 	recent: ReadonlyMap<string, Activity> = new Map(),
 	contexts: ReadonlyMap<string, Task["workerContext"]> = new Map(),
 ): WorkerOverview {
+	const ready =
+		pendingApproval === "integration" && run.status !== "paused"
+			? nodes.filter((node) => node.status === "ready_to_integrate")
+			: []
+	const refs = new Set(ready.flatMap((node) => node.artifactRefs))
+	const conflict = conflicts
+		?.slice()
+		.reverse()
+		.find((item) => ready.some((node) => item.nodeIds.includes(node.nodeId)))
 	return {
+		integration: ready.length
+			? {
+					sequence: run.eventSequence,
+					files: (artifacts ?? [])
+						.filter((item) => refs.has(item.ref))
+						.flatMap((item) => item.changedFiles ?? [item.path]),
+					conflict: conflict?.message,
+				}
+			: undefined,
 		rootTaskId: run.rootTaskId,
 		runId: run.runId,
 		status: run.status,
@@ -336,7 +355,29 @@ export class AgentRuntime implements OrchestrationExecutor {
 			settings.useWorkerWorktrees === true,
 		)
 		node.workspaceMode = workspace.isolated ? "isolated" : "shared"
-		const release = () => this.workspaces.release(workspace.workerId, true)
+		const release = async () => {
+			// VS Code can reload a Git diff after its checkout disappears. Only close
+			// clean Git comparisons belonging to this temporary checkout.
+			if (workspace.isolated) {
+				try {
+					const groups = vscode.window.tabGroups
+					const tabs = groups?.all
+						.flatMap((group) => group.tabs)
+						.filter(
+							({ input, isDirty }) =>
+								!isDirty &&
+								input instanceof vscode.TabInputTextDiff &&
+								input.original.scheme === "git" &&
+								input.modified.scheme === "file" &&
+								input.modified.fsPath.startsWith(workspace.path + path.sep),
+						)
+					if (tabs?.length) await groups.close(tabs, true)
+				} catch (error) {
+					console.warn("Could not close worker Git comparisons", error)
+				}
+			}
+			await this.workspaces.release(workspace.workerId, true)
+		}
 		// A fresh conversation keeps the node, its workspace, budget and watchdog.
 		let closed = false
 		let current: ExecutionHandle
