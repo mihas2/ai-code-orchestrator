@@ -44,6 +44,7 @@ const visibleKinds = new Set([
 	"followup",
 	"mistake_limit_reached",
 	"use_mcp_server",
+	"mcp_server_response",
 ])
 
 // Send only recent display rows. The initial prompt, API traffic and raw completion contract stay local.
@@ -64,13 +65,61 @@ function recentActivity(task: Task, skipTs?: number): Activity {
 		let text = message.text
 		if (kind === "tool" && text.length > limit) {
 			try {
-				const { tool, path, diffStats } = JSON.parse(text)
-				text = JSON.stringify({ tool, path, diffStats })
+				const {
+					tool,
+					path,
+					diffStats,
+					todos,
+					content,
+					diff,
+					regex,
+					filePattern,
+					isOutsideWorkspace,
+					isProtected,
+				} = JSON.parse(text)
+				const preview = { tool, path, diffStats, regex, filePattern, isOutsideWorkspace, isProtected }
+				// Truncate values, never serialized JSON. Keep the latest list usable even
+				// when it exceeds the normal 6k row limit, within the worker budget.
+				if (tool === "updateTodoList" && Array.isArray(todos)) {
+					if (text.length > remaining) {
+						const items = []
+						let available = remaining - 120
+						for (const item of todos) {
+							const size = JSON.stringify(item).length + 1
+							if (size > available) {
+								items.push({ content: "…", status: "pending" })
+								break
+							}
+							items.push(item)
+							available -= size
+						}
+						text = JSON.stringify({ tool, todos: items })
+					}
+				} else {
+					const value = diff ?? content
+					text = JSON.stringify(preview)
+					if (typeof value === "string" && tool !== "readFile") {
+						let length = Math.max(0, limit - text.length - 20)
+						while (length > 0) {
+							const part = JSON.stringify({
+								...preview,
+								[diff != null ? "diff" : "content"]:
+									value.slice(0, length) + (length < value.length ? "…" : ""),
+							})
+							if (part.length <= limit) {
+								text = part
+								break
+							}
+							length = Math.floor(length / 2)
+						}
+					}
+				}
+				if (text.length > remaining) break
 			} catch {
 				continue
 			}
 		}
-		if (text.length > limit) text = text.slice(0, limit) + "…"
+		if (kind !== "tool" && text.length > limit) text = text.slice(0, limit) + "…"
 		rows.push({ ts: message.ts, kind, text: redactResultSecrets(text), partial: message.partial })
 		remaining -= text.length
 	}
