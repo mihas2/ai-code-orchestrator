@@ -1,6 +1,6 @@
 import React from "react"
 import { TooltipProvider } from "@radix-ui/react-tooltip"
-import { fireEvent, render, screen } from "@testing-library/react"
+import { fireEvent, render as mount, screen } from "@testing-library/react"
 import type { WorkerOverview } from "@ai-code-orchestrator/types"
 import WorkerPanel from "../WorkerPanel"
 import { vscode } from "@src/utils/vscode"
@@ -9,6 +9,9 @@ vi.mock("@src/context/ExtensionStateContext", () => ({ useExtensionState: () => 
 vi.mock("@src/utils/vscode", () => ({ vscode: { postMessage: vi.fn() } }))
 vi.mock("@src/i18n/TranslationContext", () => ({ useAppTranslation: () => ({ t: (key: string) => key }) }))
 
+function render(ui: React.ReactElement) {
+	return mount(ui, { wrapper: TooltipProvider })
+}
 const overview: WorkerOverview = {
 	rootTaskId: "root",
 	runId: "run",
@@ -287,8 +290,8 @@ describe("worker conversation", () => {
 			}),
 		}
 		render(<WorkerPanel overview={{ ...overview, nodes: [{ ...question, request }] }} />)
-		expect(screen.getByText("src/a.ts")).toBeVisible()
-		expect(screen.getByText("../external.ts")).toBeVisible()
+		expect(screen.getByText("src/a.ts", { exact: false })).toBeVisible()
+		expect(screen.getByText("../external.ts", { exact: false })).toBeVisible()
 		expect(screen.getByText("chat:workers.outside")).toBeVisible()
 		fireEvent.click(screen.getByText("chat:reject.title"))
 		expect(vscode.postMessage).toHaveBeenCalledWith(
@@ -308,12 +311,95 @@ describe("worker conversation", () => {
 			}),
 		}
 		render(<WorkerPanel overview={{ ...overview, nodes: [{ ...question, request }] }} />)
-		expect(screen.getByText("config.ts")).toBeVisible()
+		expect(screen.getByText("config.ts", { exact: false })).toBeVisible()
 		expect(screen.getByText("chat:workers.protected")).toBeVisible()
 		expect(screen.getByText("newValue")).toBeVisible()
 		expect(vscode.postMessage).not.toHaveBeenCalled()
 	})
 
+	it("renders worker todo changes using only that worker's previous list", () => {
+		const update = (ts: number, status: string) => ({
+			ts,
+			kind: "tool",
+			text: JSON.stringify({
+				tool: "updateTodoList",
+				todos: [
+					{ id: "internal-id", content: "Check columns", status },
+					{ id: "test-id", content: "Run tests", status: "pending" },
+				],
+			}),
+		})
+		const first = { ...overview.nodes[0], activity: [update(1, "pending"), update(2, "in_progress")] }
+		const second = {
+			...overview.nodes[1],
+			request: { ts: 3, ask: "tool" as const, text: update(3, "completed").text },
+		}
+		const { container } = render(<WorkerPanel overview={{ ...overview, nodes: [first, second] }} />)
+		fireEvent.click(screen.getByText("Review API"))
+		expect(container.querySelectorAll("[data-todo-changes]")).toHaveLength(3)
+		expect(screen.getAllByText("Check columns")).toHaveLength(3)
+		expect(screen.getAllByText("Run tests")).toHaveLength(2)
+		expect(container.textContent).not.toContain("internal-id")
+		expect(container.textContent).not.toContain("updateTodoList")
+		fireEvent.click(screen.getByText("chat:approve.title"))
+		expect(vscode.postMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ taskId: "child", messageTs: 3, askResponse: "yesButtonClicked" }),
+		)
+	})
+	it("groups the worker MCP response with its call without changing foreground permissions", () => {
+		const node = {
+			...overview.nodes[0],
+			activity: [
+				{
+					ts: 1,
+					kind: "use_mcp_server",
+					text: JSON.stringify({
+						type: "use_mcp_tool",
+						serverName: "project",
+						toolName: "lookup",
+						arguments: "{}",
+					}),
+				},
+				{ ts: 2, kind: "mcp_server_response", text: "Found **endpoint**" },
+			],
+		}
+		const { container } = render(<WorkerPanel overview={{ ...overview, nodes: [node] }} />)
+		fireEvent.click(screen.getByText("Review API"))
+		expect(screen.getByText("project")).toBeVisible()
+		expect(screen.getByText("lookup")).toBeVisible()
+		expect(screen.queryByText("endpoint")).toBeNull()
+		fireEvent.click(container.querySelector("button:has(.lucide-chevron-down)")!)
+		expect(screen.getByText("endpoint")).toBeVisible()
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+	})
+	it("renders file reads and groups terminal output with its command", () => {
+		const node = {
+			...overview.nodes[0],
+			activity: [
+				{
+					ts: 1,
+					kind: "tool",
+					text: JSON.stringify({
+						tool: "readFile",
+						path: "src/handler.go",
+						content: "/project/src/handler.go",
+					}),
+				},
+				{ ts: 2, kind: "command", text: "go test ./..." },
+				{ ts: 3, kind: "command_output", text: "\u001b[32mPASS\u001b[0m" },
+			],
+		}
+		const { container } = render(<WorkerPanel overview={{ ...overview, nodes: [node] }} />)
+		fireEvent.click(screen.getByText("Review API"))
+		expect(screen.getByText("src/handler.go", { exact: false })).toBeVisible()
+		expect(container.textContent).not.toContain("readFile")
+		expect(container.textContent).not.toContain("/project/src")
+		const toggle = screen.getByRole("button", { expanded: false })
+		fireEvent.click(toggle)
+		expect(toggle).toHaveAttribute("aria-expanded", "true")
+		expect(screen.getByText("PASS")).toBeVisible()
+		expect(vscode.postMessage).not.toHaveBeenCalled()
+	})
 	it("renders formatted activity, literal command output and a formatted final result", () => {
 		const node = {
 			...overview.nodes[0],
