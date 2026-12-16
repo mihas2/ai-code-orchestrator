@@ -6,7 +6,9 @@ import { vscode } from "@src/utils/vscode"
 import MarkdownBlock from "../common/MarkdownBlock"
 import DiffView from "../common/DiffView"
 import { FollowUpSuggest } from "./FollowUpSuggest"
-import { ContextWindowProgress } from "./ContextWindowProgress"
+import { Clock, FoldVertical } from "lucide-react"
+import { LucideIconButton } from "./LucideIconButton"
+import { ContextUsageRows } from "./ContextWindowProgress"
 import { ReasoningBlock } from "./ReasoningBlock"
 
 type Worker = WorkerOverview["nodes"][number]
@@ -190,10 +192,11 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 		})
 	}
 	const edit = (value: string) => {
-		if (!editing) vscode.postMessage({ ...target, pauseWorkerAutoApproval: true })
+		if (!editing && request.ask === "followup") vscode.postMessage({ ...target, pauseWorkerAutoApproval: true })
 		setEditing(true)
 		setReply(value)
 	}
+	const limit = request.ask === "mistake_limit_reached"
 	const question = request.ask === "followup"
 	// Worker snapshots arrive during sibling streaming. Keep the countdown stable between snapshots.
 	const data = useMemo(() => (question ? parseObject(text) : undefined), [question, text])
@@ -219,21 +222,32 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 	return (
 		<fieldset disabled={sent} className="min-w-0 my-2 rounded border border-vscode-focusBorder p-2">
 			<legend className="font-semibold">
-				{question ? t("chat:questions.hasQuestion") : t("chat:workers.status.waiting")}
+				{limit
+					? t("chat:workers.paused")
+					: question
+						? t("chat:questions.hasQuestion")
+						: t("chat:workers.status.waiting")}
 			</legend>
 			{request.isProtected && <div className="text-vscode-errorForeground">{t("chat:workers.protected")}</div>}
-			{question ? (
+			{question || limit ? (
 				<>
 					<MarkdownBlock markdown={typeof data?.question === "string" ? data.question : text} />
-					<FollowUpSuggest
-						ts={request.ts}
-						suggestions={suggestions}
-						isAnswered={sent}
-						isFollowUpAutoApprovalPaused={editing}
-						onSuggestionClick={({ answer }, event) =>
-							event?.shiftKey ? edit(answer) : respond("messageResponse", answer)
-						}
-					/>
+					{question && (
+						<FollowUpSuggest
+							ts={request.ts}
+							suggestions={suggestions}
+							isAnswered={sent}
+							isFollowUpAutoApprovalPaused={editing}
+							onSuggestionClick={({ answer }, event) =>
+								event?.shiftKey ? edit(answer) : respond("messageResponse", answer)
+							}
+						/>
+					)}
+					{limit && (
+						<p className="my-1 text-xs text-vscode-descriptionForeground">
+							{t("chat:workers.restartHint")}
+						</p>
+					)}
 					<textarea
 						rows={2}
 						placeholder={t("chat:typeMessage")}
@@ -251,10 +265,26 @@ function WorkerRequest({ runId, node }: { runId: string; node: Worker }) {
 					<button
 						type="button"
 						className="cursor-pointer rounded px-2 py-1 bg-vscode-button-background text-vscode-button-foreground disabled:opacity-50"
-						disabled={!reply.trim()}
-						onClick={() => respond("messageResponse")}>
-						{t("chat:workers.reply")}
+						disabled={!limit && !reply.trim()}
+						onClick={() => respond(limit && !reply.trim() ? "yesButtonClicked" : "messageResponse")}>
+						{limit ? t("chat:workers.proceed") : t("chat:workers.reply")}
 					</button>
+					{limit && (
+						<button
+							type="button"
+							className="ml-2 cursor-pointer rounded px-2 py-1 bg-vscode-button-secondaryBackground text-vscode-button-secondaryForeground"
+							onClick={() => {
+								if (sent) return
+								setSent(true)
+								vscode.postMessage({
+									...target,
+									workerAction: "restart",
+									text: reply.trim() || undefined,
+								})
+							}}>
+							{t("chat:workers.restart")}
+						</button>
+					)}
 				</>
 			) : (
 				<>
@@ -369,53 +399,61 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 			</div>
 			{(open || waiting) && (
 				<div hidden={!open} className="px-2 pb-2 break-words select-text text-[0.94em]">
-					<div className="text-xs text-vscode-descriptionForeground">
-						{node.model && node.model !== node.mode ? node.model : null}
-					</div>
+					<table className="my-2 w-full text-sm">
+						<tbody>
+							{[
+								[t("chat:workers.model"), node.model],
+								[t("chat:workers.profile"), node.profileName],
+							].map(
+								([label, value]) =>
+									value && (
+										<tr key={label}>
+											<th className="font-medium text-left align-top w-1 whitespace-nowrap pr-3 h-[24px]">
+												{label}
+											</th>
+											<td className="font-light align-top break-all" title={value}>
+												{value}
+											</td>
+										</tr>
+									),
+							)}
+							{context && (
+								<ContextUsageRows
+									contextWindow={context.window}
+									contextTokens={context.tokens}
+									maxTokens={context.maxOutput}
+									tokensIn={context.tokensIn}
+									tokensOut={context.tokensOut}
+									condenseButton={
+										live && (
+											<LucideIconButton
+												title={
+													context.condense === "running"
+														? t("chat:contextManagement.condensation.inProgress")
+														: t("chat:task.condenseContext")
+												}
+												icon={context.condense === "queued" ? Clock : FoldVertical}
+												isLoading={context.condense === "running"}
+												disabled={!!context.condense}
+												onClick={() => action("condense")}
+											/>
+										)
+									}
+								/>
+							)}
+						</tbody>
+					</table>
 					{node.waitingFor?.map((title, i) => (
 						<div key={i} className="text-xs text-vscode-descriptionForeground">
 							<span aria-hidden className="codicon codicon-clock" /> {title}
 						</div>
 					))}
-					{context && (
-						<div className="flex flex-wrap items-center gap-2 my-1 text-xs">
-							{context.window > 0 && (
-								<ContextWindowProgress
-									contextWindow={context.window}
-									contextTokens={context.tokens}
-									maxTokens={context.maxOutput}
-								/>
-							)}
-							{live && (
-								<button
-									type="button"
-									className="flex items-center gap-1 cursor-pointer rounded px-2 py-1 bg-vscode-button-secondaryBackground text-vscode-button-secondaryForeground disabled:opacity-60"
-									disabled={!!context.condense}
-									onClick={() => action("condense")}>
-									<span
-										aria-hidden
-										className={
-											"codicon codicon-" +
-											(context.condense === "queued"
-												? "clock"
-												: context.condense
-													? "loading codicon-modifier-spin"
-													: "fold")
-										}
-									/>
-									{context.condense === "running"
-										? t("chat:contextManagement.condensation.inProgress")
-										: t("chat:task.condenseContext")}
-								</button>
-							)}
-						</div>
-					)}
 					{live && !!context?.queued && (
 						<div role="status" className="text-xs">
 							{t("chat:queuedMessages.title")} · {context.queued}
 						</div>
 					)}
-					{live && node.request?.ask !== "followup" && (
+					{live && node.request?.ask !== "followup" && node.request?.ask !== "mistake_limit_reached" && (
 						<div className="flex items-center gap-1 my-2 rounded border border-vscode-input-border bg-vscode-input-background focus-within:border-vscode-focusBorder p-1">
 							<textarea
 								rows={1}
