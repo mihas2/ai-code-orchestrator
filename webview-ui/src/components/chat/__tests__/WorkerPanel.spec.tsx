@@ -103,6 +103,49 @@ describe("WorkerPanel", () => {
 		expect(screen.queryByRole("button", { name: "chat:task.condenseContext" })).toBeNull()
 	})
 
+	it("pauses and resumes one worker without canceling it or answering a pending request", () => {
+		const show = (pause?: "paused") => (
+			<TooltipProvider>
+				<WorkerPanel
+					overview={{
+						...overview,
+						nodes: [
+							{
+								...overview.nodes[1],
+								context: {
+									tokens: 10,
+									window: 100,
+									queued: 0,
+									pause,
+									condenseError: "Compression failed",
+								},
+							},
+						],
+					}}
+				/>
+			</TooltipProvider>
+		)
+		const { rerender } = render(show())
+		fireEvent.click(screen.getByRole("button", { name: "chat:workers.pauseWorker · Review DB" }))
+		rerender(show("paused"))
+		expect(screen.getByRole("alert")).toHaveTextContent("Compression failed")
+		expect(screen.getByText("chat:approve.title")).toBeEnabled()
+		fireEvent.click(screen.getByRole("button", { name: "chat:task.condenseContext" }))
+		fireEvent.click(screen.getByRole("button", { name: "chat:workers.resumeWorker · Review DB" }))
+		expect(vscode.postMessage).toHaveBeenCalledTimes(3)
+		for (const [i, workerAction] of ["pause", "condense", "resume"].entries()) {
+			expect(vscode.postMessage).toHaveBeenNthCalledWith(
+				i + 1,
+				expect.objectContaining({
+					type: "orchestrationWorkerResponse",
+					taskId: "child",
+					instanceId: "instance",
+					workerAction,
+				}),
+			)
+		}
+	})
+
 	it("keeps earlier work visible without exposing stale requests or actions", () => {
 		const old = { ...overview.nodes[1], previous: true, title: "Earlier review", id: "old" }
 		render(<WorkerPanel overview={{ ...overview, nodes: [overview.nodes[0], old] }} />)
