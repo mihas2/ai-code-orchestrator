@@ -404,6 +404,14 @@ export const ExtensionStateContextProvider: React.FC<{ children: React.ReactNode
 					})
 					break
 				}
+				case "orchestrationWorkers": {
+					const overview = message.state?.workerOverview
+					if (overview)
+						setState((prev) =>
+							prev.currentTaskId === overview.rootTaskId ? { ...prev, workerOverview: overview } : prev,
+						)
+					break
+				}
 				case "orchestrationSnapshot": {
 					const snapshot = message.payload as OrchestrationSnapshotState | undefined
 					if (snapshot?.run?.runId && Array.isArray(snapshot.nodes)) setOrchestrationSnapshot(snapshot)

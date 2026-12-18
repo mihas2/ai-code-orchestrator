@@ -642,7 +642,16 @@ describe("ReadFileTool", () => {
 				const sibling = path.join(root, "worker-other")
 				fs.mkdirSync(sibling)
 				fs.symlinkSync(sibling, path.join(cwd, "linked"), process.platform === "win32" ? "junction" : "dir")
-				const task = { ...createMockTask(), cwd, workerPermissions: { worktreeRoot: cwd } }
+				const project = path.join(root, "project")
+				fs.mkdirSync(path.join(project, "internal", "olap"), { recursive: true })
+				const original = path.join(project, relative)
+				fs.writeFileSync(original, "original")
+				const task = {
+					...createMockTask(),
+					cwd,
+					parentTask: { cwd: project },
+					workerPermissions: { worktreeRoot: cwd },
+				}
 				const read = async (file: string, worker = true) => {
 					task.ask.mockClear()
 					await readFileTool.execute(
@@ -666,6 +675,26 @@ describe("ReadFileTool", () => {
 					isOutsideWorkspace: false,
 					reason: "(lines 280-339)",
 					decision: "approve",
+				})
+				expect(await read(path.join(cwd, relative))).toMatchObject({ path: relative, decision: "approve" })
+				expect(await read(original)).toMatchObject({ path: relative, decision: "approve" })
+				expect(mockedFsReadFile).toHaveBeenLastCalledWith(path.join(cwd, relative))
+				expect(task.aicoIgnoreController.validateAccess).toHaveBeenLastCalledWith(path.normalize(relative))
+				expect(await read(path.join(project, "linked", "plan.go"))).toMatchObject({ decision: "ask" })
+				expect(await read(project + "-other/plan.go")).toMatchObject({ decision: "ask" })
+				expect(await read(original, false)).toMatchObject({ decision: "ask" })
+				expect(mockedFsReadFile).toHaveBeenLastCalledWith(original)
+				mockedIsBinaryFile.mockResolvedValueOnce(false)
+				await readFileTool.execute(
+					{ _legacyFormat: true, files: [{ path: original }] },
+					task as any,
+					createMockCallbacks(),
+				)
+				expect(mockedFsReadFile).toHaveBeenLastCalledWith(path.join(cwd, relative), "utf8")
+				await readFileTool.handlePartial(task as any, { nativeArgs: { path: original }, partial: true } as any)
+				expect(JSON.parse(task.ask.mock.calls.at(-1)![1])).toMatchObject({
+					path: relative,
+					isOutsideWorkspace: false,
 				})
 				expect(await read(relative, false)).toMatchObject({ isOutsideWorkspace: true, decision: "ask" })
 				expect(await read("../worker-other/plan.go")).toMatchObject({

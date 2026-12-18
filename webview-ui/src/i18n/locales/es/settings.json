@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "Máximo de trabajadores paralelos",
 			"maxDepth": "Profundidad máxima",
 			"maxReworkAttempts": "Máximo de intentos de revisión",
-			"timeoutMs": "Tiempo de espera (ms)",
+			"timeoutMs": "Tiempo máximo de inactividad de la subtarea (ms)",
 			"maxRunTokens": "Máximo de tokens de ejecución",
 			"maxRunCost": "Coste máximo de ejecución",
 			"maxChildTokens": "Máximo de tokens secundarios",

@@ -95,6 +95,7 @@ export interface ExtensionMessage {
 		| "fileContent"
 		| "orchestrationSnapshot"
 		| "orchestrationEvent"
+		| "orchestrationWorkers"
 	text?: string
 	/** For fileContent: { path, content, error? } */
 	fileContent?: { path: string; content: string | null; error?: string }
@@ -230,6 +231,43 @@ export interface OpenAiCodexRateLimitsMessage {
 	error?: string
 }
 
+/** Bounded presentation data. Never forward a worker's entire conversation into the root chat. */
+export interface WorkerOverview {
+	rootTaskId: string
+	runId: string
+	status: string
+	limit: number
+	needsPlanApproval: boolean
+	integration?: { sequence: number; files: string[]; conflict?: string }
+	nodes: Array<{
+		id: string
+		title: string
+		objective: string
+		mode: string
+		model?: string
+		profileName?: string
+		status: string
+		taskId?: string
+		instanceId?: string
+		context?: {
+			tokens: number
+			window: number
+			maxOutput?: number
+			tokensIn?: number
+			tokensOut?: number
+			condense?: "queued" | "running"
+			condenseError?: string
+			pause?: "queued" | "paused"
+			queued: number
+		}
+		previous?: boolean
+		waitingFor?: string[]
+		activity: Array<string | { ts: number; kind: string; text: string; partial?: boolean }>
+		result?: string
+		request?: Pick<ClineMessage, "ts" | "ask" | "text" | "isProtected"> & { executionId?: string }
+	}>
+}
+
 export type ExtensionState = Pick<
 	GlobalSettings,
 	| "currentApiConfigName"
@@ -299,6 +337,7 @@ export type ExtensionState = Pick<
 	lockApiConfigAcrossModes?: boolean
 	version: string
 	clineMessages: ClineMessage[]
+	workerOverview?: WorkerOverview | null
 	currentTaskId?: string
 	currentTaskInstanceId?: string
 	currentTaskItem?: HistoryItem
@@ -548,11 +587,13 @@ export interface WebviewMessage {
 		| "orchestrationPause"
 		| "orchestrationResume"
 		| "orchestrationCancel"
+		| "orchestrationWorkerResponse"
 		| "orchestrationRetry"
 		| "orchestrationReview"
 		| "orchestrationOpenTask"
 		| "orchestrationViewDiff"
 		| "orchestrationApprovePlan"
+		| "orchestrationPreviewIntegration"
 		| "orchestrationApproveIntegration"
 		| "updateOrchestrationSettings"
 	text?: string
@@ -563,6 +604,7 @@ export interface WebviewMessage {
 	role?: string
 	roleAssignment?: import("./orchestration.js").RoleAssignments["roles"][string]
 	orchestrationRunId?: string
+	orchestrationSequence?: number
 	orchestrationNodeId?: string
 	taskId?: string
 	instanceId?: string
@@ -612,6 +654,8 @@ export interface WebviewMessage {
 	requestId?: string
 	ids?: string[]
 	terminalOperation?: "continue" | "abort"
+	workerAction?: "note" | "condense" | "restart" | "pause" | "resume"
+	pauseWorkerAutoApproval?: boolean
 	executionId?: string // STOP-004: Terminal operation execution identity
 	messageTs?: number
 	restoreCheckpoint?: boolean

@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { useMemo, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 
 import { formatLargeNumber } from "@/utils/format"
@@ -93,6 +93,58 @@ export const ContextWindowProgress = ({ contextWindow, contextTokens, maxTokens 
 				</StandardTooltip>
 				<div data-testid="context-window-size">{formatLargeNumber(safeContextWindow)}</div>
 			</div>
+		</>
+	)
+}
+
+export function ContextUsageRows({
+	contextWindow,
+	contextTokens,
+	maxTokens,
+	tokensIn,
+	tokensOut,
+	condenseButton,
+}: ContextWindowProgressProps & {
+	tokensIn?: number
+	tokensOut?: number
+	condenseButton?: ReactNode
+}) {
+	const { t } = useTranslation()
+	return (
+		<>
+			{contextWindow > 0 && (
+				<tr>
+					<th
+						className="font-medium text-left align-top w-1 whitespace-nowrap pr-3 h-[24px]"
+						data-testid="context-window-label">
+						{t("chat:task.contextWindow")}
+					</th>
+					<td className="font-light align-top">
+						<div className={`max-w-md min-h-7 -mt-1.5 flex items-center flex-nowrap gap-1`}>
+							<ContextWindowProgress
+								contextWindow={contextWindow}
+								contextTokens={contextTokens || 0}
+								maxTokens={maxTokens || undefined}
+							/>
+							{condenseButton}
+						</div>
+					</td>
+				</tr>
+			)}
+
+			<tr>
+				<th className="font-medium text-left align-top w-1 whitespace-nowrap pr-3 h-[24px]">
+					{t("chat:task.tokens")}
+				</th>
+				<td className="font-light align-top">
+					<div className="flex items-center gap-1 flex-wrap">
+						{typeof tokensIn === "number" && tokensIn > 0 && <span>↑ {formatLargeNumber(tokensIn)}</span>}
+						{typeof tokensOut === "number" && tokensOut > 0 && (
+							<span>↓ {formatLargeNumber(tokensOut)}</span>
+						)}
+					</div>
+				</td>
+			</tr>
 		</>
 	)
 }

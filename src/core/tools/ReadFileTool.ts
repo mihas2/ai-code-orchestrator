@@ -74,6 +74,16 @@ interface FileResult {
 
 // ─── Tool Implementation ──────────────────────────────────────────────────────
 
+// Assignments may quote absolute paths from the parent checkout. Resolve them
+// before ignore checks, approval, tracking and I/O so all see the same file.
+// The usual worktree check still validates the destination, including symlinks.
+function workerReadPath(task: Task, file: string): string {
+	if (!file || !task.workerPermissions?.worktreeRoot || !path.isAbsolute(file)) return file
+	const project = task.parentTask?.cwd
+	if (!project || isPathOutsideWorkspace(file, project)) return file
+	return path.relative(project, file) || "."
+}
+
 export class ReadFileTool extends BaseTool<"read_file"> {
 	readonly name = "read_file" as const
 
@@ -92,7 +102,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 	private async executeNew(params: ReadFileParams, task: Task, callbacks: ToolCallbacks): Promise<void> {
 		const { pushToolResult } = callbacks
 		const modelInfo = task.api.getModel().info
-		const filePath = params.path
+		const filePath = params.path && workerReadPath(task, params.path)
 
 		// Validate input
 		if (!filePath) {
@@ -661,6 +671,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 			}
 		}
 
+		filePath = workerReadPath(task, filePath)
 		const fullPath = filePath ? path.resolve(task.cwd, filePath) : ""
 		const sharedMessageProps: ClineSayTool = {
 			tool: "readFile",
@@ -701,7 +712,7 @@ export class ReadFileTool extends BaseTool<"read_file"> {
 		const results: string[] = []
 
 		for (const entry of fileEntries) {
-			const relPath = entry.path
+			const relPath = workerReadPath(task, entry.path)
 			const fullPath = path.resolve(task.cwd, relPath)
 
 			// AicoIgnore validation

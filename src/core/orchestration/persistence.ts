@@ -17,7 +17,7 @@ interface Store {
 const MAX_EVENTS = 1000
 const snapshotSchema = z
 	.object({
-		run: z.object({ runId: z.string(), status: z.string(), eventSequence: z.number().finite() }),
+		run: z.object({ runId: z.string(), status: z.string(), eventSequence: z.number().finite() }).passthrough(),
 		nodes: z.array(z.unknown()),
 		events: z.array(z.unknown()),
 		capturedAt: z.number().finite(),
@@ -30,6 +30,19 @@ export class GlobalStateOrchestrationPersistence implements OrchestrationPersist
 	constructor(private readonly state: GlobalStateLike) {}
 	async load(id: string) {
 		return this.read().snapshots[id]
+	}
+	batchesForRoot(rootTaskId: string) {
+		return Object.values(this.read().snapshots)
+			.filter((s) => s.run.rootTaskId === rootTaskId && s.run.toolCallId)
+			.sort((a, b) => a.run.createdAt - b.run.createdAt)
+	}
+	latestForRoot(rootTaskId: string) {
+		let latest: OrchestrationSnapshot | undefined
+		for (const snapshot of Object.values(this.read().snapshots)) {
+			if (snapshot.run.rootTaskId === rootTaskId && (!latest || snapshot.run.createdAt >= latest.run.createdAt))
+				latest = snapshot
+		}
+		return latest
 	}
 	async save(snapshot: OrchestrationSnapshot, event?: OrchestrationEvent): Promise<void> {
 		const operation = this.queue.then(async () => {

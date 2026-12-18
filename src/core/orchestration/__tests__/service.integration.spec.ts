@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { GitIntegrationAdapter } from "../integrationAdapter"
-import { parseAndValidatePlan } from "../planner"
+import { batchReport, parseAndValidatePlan } from "../planner"
 import { OrchestrationService } from "../service"
 import type { OrchestrationPersistence } from "../persistence"
 import type { OrchestrationSnapshot, ResultContract, StartOrchestrationInput } from "../types"
@@ -86,6 +86,120 @@ const node = (nodeId: string, dependsOn: string[] = []) => ({
 })
 
 describe("OrchestrationService integration", () => {
+	it.each(["major", "blocker"] as const)(
+		"returns %s findings to the coordinator and honors patch approval",
+		async (severity) => {
+			const store = memory()
+			const finding = { id: "f1", severity, message: "Wrong column selection", file: "src/api/columns.go" }
+			const review = {
+				review: vi.fn(async () => ({
+					findings: [
+						{
+							...finding,
+							provenance: {
+								source: "worker" as const,
+								artifactRefs: [],
+								conflictRefs: [],
+								detectedAt: 1,
+							},
+						},
+					],
+					artifactRefs: [],
+				})),
+			}
+			const integration = {
+				check: vi.fn(async () => ({ safe: true, conflicts: [] })),
+				integrate: vi.fn(async () => ({ artifactRefs: ["change.patch"] })),
+			}
+			const service = new OrchestrationService(
+				store.persistence,
+				{
+					maxParallel: 2,
+					start: async ({ node }) => {
+						node.workspaceMode = "isolated"
+						return { taskId: node.nodeId, cancel: async () => undefined }
+					},
+				},
+				undefined,
+				{ review, integration },
+			)
+			const plan = input([node("api"), node("ui")])
+			await service.start({
+				...plan,
+				toolCallId: "parallel",
+				settings: { ...settings, reviewPolicy: "completion", requireIntegrationApproval: true },
+			})
+			await service.dispatch(plan.runId)
+			const joined = service.joinBatch(plan.runId, plan.rootTaskId)
+			await service.handleChildEvent({
+				runId: plan.runId,
+				nodeId: "ui",
+				idempotencyKey: "ui",
+				status: "integrated",
+				result: { ...result("diagnosis"), findings: [finding] },
+			})
+			expect(store.get().nodes[1].status).toBe("integrated")
+			expect(store.get().pendingApproval).toBeUndefined()
+			await service.handleChildEvent({
+				runId: plan.runId,
+				nodeId: "api",
+				idempotencyKey: "api",
+				status: "integrated",
+				result: { ...result("implementation"), filesChanged: [finding.file], findings: [finding] },
+				artifacts: [
+					{
+						ref: "change.patch",
+						runId: plan.runId,
+						nodeId: "api",
+						attempt: 1,
+						path: finding.file,
+						changedFiles: [finding.file],
+						preserved: true,
+					},
+				],
+			})
+			expect(store.get().pendingApproval).toBe("integration")
+			expect(integration.integrate).not.toHaveBeenCalled()
+			await service.approveIntegration(plan.runId, plan.rootTaskId)
+			const snapshot = await joined
+			expect(snapshot.run.status).toBe("completed")
+			expect(integration.integrate).toHaveBeenCalledOnce()
+			expect(snapshot.nodes.map((n) => n.attempt)).toEqual([1, 1])
+			expect(batchReport(snapshot)).toContain(JSON.stringify(finding))
+			expect(batchReport(snapshot)).not.toContain("Review findings require a coordinator decision")
+		},
+	)
+
+	it("keeps an independent blocker effective even when the worker reported the same issue", async () => {
+		const store = memory()
+		const finding = { id: "f", severity: "blocker" as const, message: "Test failed" }
+		const service = new OrchestrationService(
+			store.persistence,
+			{ start: async () => ({ taskId: "a", cancel: async () => undefined }) },
+			undefined,
+			{
+				review: {
+					review: async () => ({
+						findings: [{ ...finding, provenance: { artifactRefs: [], conflictRefs: [], detectedAt: 1 } }],
+						artifactRefs: [],
+					}),
+				},
+			},
+		)
+		const plan = input([node("api")])
+		await service.start({ ...plan, toolCallId: "one", settings: { ...settings, reviewPolicy: "completion" } })
+		await service.dispatch(plan.runId)
+		await service.handleChildEvent({
+			runId: plan.runId,
+			nodeId: "api",
+			idempotencyKey: "done",
+			status: "integrated",
+			result: { ...result(), findings: [finding] },
+		})
+		const snapshot = await service.joinBatch(plan.runId, plan.rootTaskId)
+		expect(snapshot.nodes[0].error?.code).toBe("review_blocked")
+	})
+
 	it.each([true, false])(
 		"integrates a predecessor before starting its successor (approval %s)",
 		async (requireIntegrationApproval) => {

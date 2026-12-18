@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "Pekerja paralel maksimum",
 			"maxDepth": "Kedalaman maksimum",
 			"maxReworkAttempts": "Upaya pengerjaan ulang maksimum",
-			"timeoutMs": "Batas waktu (ms)",
+			"timeoutMs": "Batas waktu subtugas tidak aktif (ms)",
 			"maxRunTokens": "Token maksimum per proses",
 			"maxRunCost": "Biaya maksimum per proses",
 			"maxChildTokens": "Token maksimum tugas turunan",

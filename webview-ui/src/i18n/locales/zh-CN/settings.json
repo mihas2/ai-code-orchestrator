@@ -1002,7 +1002,7 @@
 			"maxParallelWorkers": "最大并行工作器数",
 			"maxDepth": "最大深度",
 			"maxReworkAttempts": "最大返工次数",
-			"timeoutMs": "超时（毫秒）",
+			"timeoutMs": "子任务空闲超时时间（毫秒）",
 			"maxRunTokens": "单次运行最大 Token 数",
 			"maxRunCost": "单次运行最大成本",
 			"maxChildTokens": "子任务最大 Token 数",

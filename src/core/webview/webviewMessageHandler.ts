@@ -95,8 +95,9 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 	const updateGlobalState = async <K extends keyof GlobalState>(key: K, value: GlobalState[K]) =>
 		await provider.contextProxy.setValue(key, value)
 
+	const chatTask = () => provider.getChatTask?.() ?? provider.getCurrentTask()
 	const getCurrentCwd = () => {
-		return provider.getCurrentTask()?.cwd || provider.cwd
+		return chatTask()?.cwd || provider.cwd
 	}
 
 	/**
@@ -575,6 +576,9 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			await provider.postStateToWebview()
 			break
 		}
+		case "orchestrationWorkerResponse":
+			if (!provider.respondToWorker(message)) provider.log("[Orchestration] Ignored stale worker response")
+			break
 		case "orchestrationOpenTask":
 		case "orchestrationViewDiff": {
 			const runId = message.orchestrationRunId
@@ -600,6 +604,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 		case "orchestrationRetry":
 		case "orchestrationReview":
 		case "orchestrationApprovePlan":
+		case "orchestrationPreviewIntegration":
 		case "orchestrationApproveIntegration": {
 			const runId = message.orchestrationRunId
 			if (!runId) throw new Error("Orchestration run id is required")
@@ -632,8 +637,45 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 				case "orchestrationApprovePlan":
 					await service.approvePlan(runId)
 					break
-				case "orchestrationApproveIntegration":
-					await service.approveIntegration(runId, rootTaskId)
+				case "orchestrationPreviewIntegration":
+				case "orchestrationApproveIntegration": {
+					const snapshot = await service.getSnapshot(runId)
+					const sequence = message.orchestrationSequence
+					if (
+						snapshot.run.rootTaskId !== rootTaskId ||
+						snapshot.pendingApproval !== "integration" ||
+						sequence === undefined ||
+						sequence !== snapshot.run.eventSequence ||
+						provider.getWorkerOverview()?.runId !== runId
+					) {
+						await provider.postStateToWebviewWithoutTaskHistory()
+						break
+					}
+					try {
+						if (message.type === "orchestrationApproveIntegration") {
+							await service.approveIntegration(runId, rootTaskId, sequence)
+							break
+						}
+						const refs = new Set(
+							snapshot.nodes
+								.filter((n) => n.status === "ready_to_integrate")
+								.flatMap((n) => n.artifactRefs),
+						)
+						const artifacts = (snapshot.artifacts ?? []).filter((a) => refs.has(a.ref))
+						const { GitIntegrationAdapter } = await import("../orchestration/integrationAdapter")
+						const integration = new GitIntegrationAdapter(provider.cwd)
+						const content = (await Promise.all(artifacts.map((a) => integration.preview(a)))).join("\n")
+						if (snapshot.run.eventSequence === sequence && provider.getCurrentTask() === currentTask) {
+							await vscode.window.showTextDocument(
+								await vscode.workspace.openTextDocument({ content, language: "diff" }),
+								{ preview: true },
+							)
+						}
+					} catch (error) {
+						void vscode.window.showErrorMessage(String(error))
+					}
+					break
+				}
 			}
 			await provider.postMessageToWebview({
 				type: "orchestrationSnapshot",
@@ -723,19 +765,11 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					const root = await provider.createTask(resolved.text, resolved.images, undefined, {
 						taskId: message.taskId,
 						startTask: false,
+						orchestrationRoot: true,
 						initialStatus: "active",
 					})
-					try {
-						const run = await provider.planOrchestration(resolved.text, `run:${root.taskId}`, root.taskId)
-						await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
-						if (!run.settingsSnapshot.requirePlanApproval)
-							await (await provider.getOrchestrationService()).dispatch(run.runId)
-					} catch (error) {
-						await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
-						vscode.window.showErrorMessage(
-							`Failed to plan orchestration: ${error instanceof Error ? error.message : String(error)}`,
-						)
-					}
+					await provider.postMessageToWebview({ type: "invoke", invoke: "newChat" })
+					await root.start()
 					break
 				}
 			}
@@ -768,7 +802,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "askResponse":
 			{
-				const task = provider.getCurrentTask()
+				const task = chatTask()
 				const messageTaskId = message.taskId
 				const messageInstanceId = message.instanceId
 				const currentTaskId = task?.taskId
@@ -826,7 +860,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// We do NOT re-check getPendingCommandApproval here because the snapshot
 							// is already claimed (moved to claimedCommandApproval). Instead we verify
 							// task identity so we don't write to a replacement task's settings.
-							const chainTask = provider.getCurrentTask()
+							const chainTask = chatTask()
 							if (
 								!chainTask ||
 								chainTask.taskId !== capturedTaskId ||
@@ -840,7 +874,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// --- token validity check BEFORE persistence update ---
 							// Re-verify the original task is still active before writing settings.
 							// If the task changed between getValue and update, discard and skip.
-							const preUpdateTask = provider.getCurrentTask()
+							const preUpdateTask = chatTask()
 							if (
 								!preUpdateTask ||
 								preUpdateTask.taskId !== capturedTaskId ||
@@ -862,7 +896,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 							// skip setValue (settings were already written, but we avoid committing
 							// state to a new task's context). This is best-effort; the update
 							// already succeeded so we log the residual but don't rollback.
-							const postUpdateTask = provider.getCurrentTask()
+							const postUpdateTask = chatTask()
 							if (
 								!postUpdateTask ||
 								postUpdateTask.taskId !== capturedTaskId ||
@@ -906,7 +940,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 					const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
 
 					// After all awaits, re-verify task identity then commit the claimed token.
-					const freshTask = provider.getCurrentTask()
+					const freshTask = chatTask()
 					if (
 						!freshTask ||
 						freshTask.taskId !== message.taskId ||
@@ -939,6 +973,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 				const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
 
+				if (task !== chatTask()) break
 				task?.handleWebviewAskResponse(message.askResponse!, resolved.text, resolved.images)
 			}
 			break
@@ -1043,7 +1078,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "terminalOperation":
 			if (message.terminalOperation) {
-				const currentTask = provider.getCurrentTask()
+				const currentTask = chatTask()
 				if (!currentTask) {
 					console.warn("[webviewMessageHandler] No current task for terminal operation")
 					break
@@ -1574,7 +1609,7 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			break
 		case "cancelAutoApproval":
 			// Cancel any pending auto-approval timeout for the current task
-			provider.getCurrentTask()?.cancelAutoApprovalTimeout()
+			chatTask()?.cancelAutoApprovalTimeout()
 			break
 		case "allowedCommands": {
 			// Validate and sanitize the commands array
@@ -3175,17 +3210,17 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 
 		case "queueMessage": {
 			const resolved = await resolveIncomingImages({ text: message.text, images: message.images })
-			provider.getCurrentTask()?.messageQueueService.addMessage(resolved.text, resolved.images)
+			chatTask()?.messageQueueService.addMessage(resolved.text, resolved.images)
 			break
 		}
 		case "removeQueuedMessage": {
-			provider.getCurrentTask()?.messageQueueService.removeMessage(message.text ?? "")
+			chatTask()?.messageQueueService.removeMessage(message.text ?? "")
 			break
 		}
 		case "editQueuedMessage": {
 			if (message.payload) {
 				const { id, text, images } = message.payload as EditQueuedMessagePayload
-				provider.getCurrentTask()?.messageQueueService.updateMessage(id, text, images)
+				chatTask()?.messageQueueService.updateMessage(id, text, images)
 			}
 
 			break

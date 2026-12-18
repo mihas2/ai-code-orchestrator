@@ -3,7 +3,8 @@
 import os from "os"
 import * as path from "path"
 
-// Mock modules BEFORE imports
+// The global setup imports path with its default workspace. Reload it with this suite’s editor mock.
+vi.hoisted(() => vi.resetModules())
 vi.mock("vscode", () => ({
 	window: {
 		activeTextEditor: {
@@ -61,7 +62,10 @@ describe("Path Utilities", () => {
 			expect(getWorkspacePath("/Users/test/project")).toBe("/test/workspaceFolder")
 		})
 
-		it("should return undefined when outside a workspace", () => {})
+		it("displays absolute project files relative to the active editor workspace", () => {
+			const root = getWorkspacePath()
+			expect(getReadablePath(root, path.join(root, "src", "example.ts"))).toBe("src/example.ts")
+		})
 	})
 
 	describe("getReadablePath", () => {

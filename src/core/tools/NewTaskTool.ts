@@ -9,13 +9,19 @@ import { t } from "../../i18n"
 import { parseMarkdownChecklist } from "./UpdateTodoListTool"
 import { Package } from "../../shared/package"
 import { BaseTool, ToolCallbacks } from "./BaseTool"
-import type { ToolUse } from "../../shared/tools"
+import { z } from "zod"
+import type { ToolUse, NativeToolArgs } from "../../shared/tools"
 
-interface NewTaskParams {
-	mode: string
-	message: string
-	todos?: string
-}
+type NewTaskParams = NativeToolArgs["new_task"]
+const brief = z
+	.object({
+		mode: z.string().trim().min(1),
+		message: z.string().trim().min(1),
+		todos: z.string().optional(),
+		write: z.array(z.string().trim().min(1)).optional(),
+	})
+	.strict()
+const batch = brief.extend({ parallel: z.array(brief).max(31).optional() })
 
 export class NewTaskTool extends BaseTool<"new_task"> {
 	readonly name = "new_task" as const
@@ -93,6 +99,57 @@ export class NewTaskTool extends BaseTool<"new_task"> {
 
 			if (!targetMode) {
 				pushToolResult(formatResponse.toolError(`Invalid mode: ${mode}`))
+				return
+			}
+
+			if (task.orchestrationRoot) {
+				const parsed = batch.safeParse(params)
+				if (!parsed.success) {
+					pushToolResult(
+						formatResponse.toolError(
+							"Invalid delegation: " + parsed.error.issues.map((i) => i.path.join(".")).join(", "),
+						),
+					)
+					return
+				}
+				const { parallel = [], ...first } = parsed.data
+				const jobs = [first, ...parallel]
+				for (const job of jobs) {
+					if (
+						!getModeBySlug(job.mode, state?.customModes) ||
+						job.mode === task.taskMode ||
+						job.mode === "orchestrator"
+					) {
+						pushToolResult(formatResponse.toolError("Invalid worker mode: " + job.mode))
+						return
+					}
+					if (requireTodos && job.todos === undefined) {
+						pushToolResult(formatResponse.toolError("Each assignment requires todos"))
+						return
+					}
+					if (job.todos) parseMarkdownChecklist(job.todos)
+				}
+				const content = jobs
+					.map((job) =>
+						["**" + job.mode + "**", job.message, job.write?.length ? job.write.join(", ") : "", job.todos]
+							.filter(Boolean)
+							.join("\n\n"),
+					)
+					.join("\n\n---\n\n")
+				if (
+					!(await askApproval(
+						"tool",
+						JSON.stringify({ tool: "newTask", mode: jobs.map((job) => job.mode).join(" + "), content }),
+					))
+				)
+					return
+				if (task.abort) return
+				const report = await provider.delegateWorkerBatch(task, jobs, callbacks.toolCallId)
+				if (!task.abort) pushToolResult(report)
+				return
+			}
+			if (params.parallel?.length || params.write !== undefined) {
+				pushToolResult(formatResponse.toolError("Scoped parallel delegation requires the orchestrator."))
 				return
 			}
 

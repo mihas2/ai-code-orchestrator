@@ -72,6 +72,24 @@ const terminalNode = new Set<NodeStatus>(["integrated", "failed", "canceled"])
 const workerKey = (runId: string, nodeId: string) => JSON.stringify([runId, nodeId])
 
 export class OrchestrationService implements OrchestratorService {
+	// The parent stays in its ordinary tool loop. Resolve once the entire batch has
+	// settled (including any pending integration approval), never on a single child event.
+	private readonly joins = new Map<string, (snapshot: OrchestrationSnapshot) => void>()
+
+	async joinBatch(id: string, rootTaskId: string): Promise<OrchestrationSnapshot> {
+		const snapshot = await this.require(id, rootTaskId, true)
+		if (!snapshot.run.toolCallId) throw new Error("Not a worker batch")
+		if (terminalRun.has(snapshot.run.status)) return snapshot
+		if (this.joins.has(id)) throw new Error("Worker batch already has a waiting parent")
+		return new Promise((resolve) => this.joins.set(id, resolve))
+	}
+
+	private settleBatch(s: OrchestrationSnapshot) {
+		if (!s.run.toolCallId || !terminalRun.has(s.run.status)) return
+		this.joins.get(s.run.runId)?.(s)
+		this.joins.delete(s.run.runId)
+	}
+
 	private snapshots = new Map<string, OrchestrationSnapshot>()
 	private logAggregators = new Map<string, LogAggregator>()
 	private handles = new Map<string, ExecutionHandle>()
@@ -120,6 +138,7 @@ export class OrchestrationService implements OrchestratorService {
 		const now = input.now ?? Date.now()
 		const run: OrchestrationRun = {
 			schemaVersion: 1,
+			toolCallId: input.toolCallId,
 			runId: input.runId,
 			rootTaskId: input.rootTaskId,
 			status: "planning",
@@ -162,7 +181,11 @@ export class OrchestrationService implements OrchestratorService {
 		return run
 	}
 
-	async dispatch(id: string) {
+	dispatch(id: string) {
+		return this.enqueueCompletion(id, () => this.dispatchReady(id))
+	}
+
+	private async dispatchReady(id: string) {
 		const s = await this.require(id)
 		// Dispatch is only valid while planning or executing. In particular, do not
 		// redispatch ready-to-integrate nodes after an integration conflict.
@@ -179,7 +202,7 @@ export class OrchestrationService implements OrchestratorService {
 			assertRunTransition(s.run.status, "dispatching")
 			s.run.status = "dispatching"
 		}
-		// Task has one active slot; honor the executor's safe concurrency cap.
+		// Reserve slots before starting independent task loops.
 		const capacity = Math.max(
 			0,
 			Math.min(s.run.settingsSnapshot.maxParallelWorkers, this.executor.maxParallel ?? 1) -
@@ -192,20 +215,25 @@ export class OrchestrationService implements OrchestratorService {
 				n.dependsOn.every((d) => byId.get(d)?.status === "integrated"),
 		)
 		const selected: OrchestrationNode[] = []
+		const writeScopes = (node: OrchestrationNode) => {
+			const { write, include } = node.inputContract.fileScopes
+			if (this.executor.writeScopes) return this.executor.writeScopes(node)
+			return write ?? include
+		}
 		const active = s.nodes.filter((node) => s.run.activeNodeIds.includes(node.nodeId))
 		for (const candidate of ready) {
 			if (selected.length >= capacity) break
 			// Check if candidate's fileScopes overlap with active or already selected nodes
 			// Workers in the main repository must not have conflicting write scopes
-			const writes = candidate.inputContract.fileScopes.write ?? candidate.inputContract.fileScopes.include
+			const writes = writeScopes(candidate)
 			const overlaps = [...active, ...selected].some((other) => {
-				const otherWrites = other.inputContract.fileScopes.write ?? other.inputContract.fileScopes.include
+				const otherWrites = writeScopes(other)
 				return this.hasScopeOverlap(writes, otherWrites)
 			})
 			if (!overlaps) selected.push(candidate)
 		}
 		for (const n of selected) {
-			if (terminalRun.has(s.run.status)) break
+			if (terminalRun.has(s.run.status) || s.run.statusBeforePause) break
 			const childLimit = s.run.settingsSnapshot.maxChildTokens
 			if (childLimit !== undefined && n.inputContract.tokenBudget > childLimit) {
 				await this.failNode(s, n, {
@@ -255,6 +283,18 @@ export class OrchestrationService implements OrchestratorService {
 				`node:${id}:${n.nodeId}:${n.attempt}:running`,
 			)
 			try {
+				// Pass only integrated, direct predecessors. Never copy a sibling's transcript.
+				n.inputContract.dependencySummaries = n.dependsOn.flatMap((nodeId) => {
+					const upstream = byId.get(nodeId)
+					if (upstream?.status !== "integrated" || !upstream.outputContract) return []
+					return [
+						{
+							nodeId,
+							summary: upstream.outputContract.summary.slice(0, 4000),
+							artifactRefs: [...upstream.artifactRefs],
+						},
+					]
+				})
 				const handle = await this.executor.start({
 					run: s.run,
 					node: n,
@@ -268,6 +308,7 @@ export class OrchestrationService implements OrchestratorService {
 				this.handles.set(workerKey(id, n.nodeId), handle)
 				this.startWatchdog(s, n, handle)
 			} catch (error) {
+				if (terminalRun.has(s.run.status)) break
 				await this.failNode(s, n, {
 					code: "dispatch_failed",
 					message: error instanceof Error ? error.message : String(error),
@@ -285,6 +326,49 @@ export class OrchestrationService implements OrchestratorService {
 			s.run.status = "running"
 		}
 		this.blockFailedDependencies(s)
+		// If every selected worker failed to start, no completion will wake the remaining queue.
+		if (
+			s.run.toolCallId &&
+			!s.run.activeNodeIds.length &&
+			selected.length &&
+			selected.every((n) => n.status === "failed") &&
+			ready.some((n) => n.status === "planned")
+		) {
+			await this.dispatchReady(id)
+			return
+		}
+		// If another sibling finishes after a cancellation, full synthesis is
+		// impossible. Close the run once all independent work has drained.
+		if (
+			!terminalRun.has(s.run.status) &&
+			s.nodes.some((n) => n.status === "canceled") &&
+			s.nodes.every((n) => terminalNode.has(n.status) || n.status === "blocked")
+		) {
+			if (s.run.toolCallId) {
+				s.run.status = "canceled"
+				await this.saveEvent(s, "nodeReport", { status: "canceled" }, "batch:" + id + ":drained")
+				await this.persist(s)
+			} else await this.cancel(id, s.run.rootTaskId)
+			return
+		}
+		// A failed node can leave an otherwise live DAG with no worker to prompt the parent.
+		const failures = s.nodes.filter((node) => node.status === "failed")
+		if (
+			failures.length &&
+			!s.run.activeNodeIds.length &&
+			!terminalRun.has(s.run.status) &&
+			!s.pendingApproval &&
+			s.nodes.every((node) => terminalNode.has(node.status) || node.status === "blocked")
+		) {
+			// A native tool returns the failure to its caller, which decides whether to retry.
+			if (s.run.toolCallId) s.run.status = "failed"
+			await this.saveEvent(
+				s,
+				"orchestrationError",
+				{ status: "workers_failed", nodeIds: failures.map((node) => node.nodeId) },
+				"workers-failed:" + JSON.stringify(failures.map((node) => [node.nodeId, node.attempt])),
+			)
+		}
 		await this.persist(s)
 	}
 
@@ -308,15 +392,28 @@ export class OrchestrationService implements OrchestratorService {
 		const s = await this.require(e.runId),
 			n = s.nodes.find((x) => x.nodeId === e.nodeId)
 		if (!n) throw new Error("Unknown orchestration node")
+		if (e.attempt !== undefined && n.attempt !== e.attempt) return
 		if (s.events.some((x) => x.idempotencyKey === e.idempotencyKey)) return
 		if (terminalRun.has(s.run.status) || n.status !== "running") return
 		const completion = e.status === "integrated" || e.status === "ready_to_integrate"
-		const requiresReview = !!this.adapters.review && s.run.settingsSnapshot.reviewPolicy !== "off"
+		// Reviewer findings are the answer to the coordinator, not orders to run the reviewer again.
+		const requiresReview =
+			!!this.adapters.review &&
+			s.run.settingsSnapshot.reviewPolicy !== "off" &&
+			!(s.run.toolCallId && n.mode === "reviewer")
 		const requiresIntegration = !!this.adapters.integration || s.run.settingsSnapshot.requireIntegrationApproval
 		let reportedStatus = e.status
 		let error = e.error
 		if (completion) {
-			if (e.result && e.result.status !== "completed") {
+			if (
+				s.run.toolCallId &&
+				e.result?.status === "partial" &&
+				!e.result.filesChanged.length &&
+				!e.artifacts?.length
+			) {
+				// A diagnostic with open questions is useful evidence. Never integrate unfinished patches.
+				reportedStatus = "integrated"
+			} else if (e.result && e.result.status !== "completed") {
 				reportedStatus = "failed"
 				error = { code: `worker_${e.result.status}`, message: e.result.summary, recoverable: true }
 			} else if (requiresReview && !e.result) {
@@ -420,7 +517,7 @@ export class OrchestrationService implements OrchestratorService {
 		this.blockFailedDependencies(s)
 		await this.finishIfReady(s)
 		await this.persist(s)
-		if (!terminalRun.has(s.run.status) && s.run.status !== "paused") await this.dispatch(e.runId)
+		if (!terminalRun.has(s.run.status) && s.run.status !== "paused") await this.dispatchReady(e.runId)
 	}
 
 	async approvePlan(id: string) {
@@ -442,7 +539,7 @@ export class OrchestrationService implements OrchestratorService {
 			delete s.pendingApproval
 			await this.finishIfReady(s, true)
 			await this.persist(s)
-			await this.dispatch(id)
+			await this.dispatchReady(id)
 		})
 	}
 	async reviewNodeById(id: string, nid: string) {
@@ -465,7 +562,32 @@ export class OrchestrationService implements OrchestratorService {
 			terminalRun.has(s.run.status)
 		)
 			throw new Error("Node cannot be retried or reworked")
-		n.status = "planned"
+		this.requeue(s, [n])
+		await this.persist(s)
+		await this.dispatch(id)
+	}
+
+	// Explicit Resume retries the failed batch once, preserving integrated results and usage.
+	async retryFailedWorkers(id: string, expectedRootTaskId: string) {
+		await this.enqueueCompletion(id, async () => {
+			const s = await this.require(id, expectedRootTaskId, true)
+			if (terminalRun.has(s.run.status) || s.run.activeNodeIds.length || s.pendingApproval) return
+			const failed = s.nodes.filter((node) => node.status === "failed")
+			if (!failed.length) return
+			if (failed.some((node) => !node.error?.recoverable || node.attempt >= node.maxAttempts))
+				throw new Error("Worker retry unavailable or limit reached. Send a new instruction to replan.")
+			this.requeue(s, failed)
+			await this.persist(s)
+			await this.dispatchReady(id)
+		})
+	}
+
+	private requeue(s: OrchestrationSnapshot, nodes: OrchestrationNode[]) {
+		for (const node of nodes) {
+			node.status = "planned"
+			delete node.error
+			delete node.timestamps.failed
+		}
 		// A retry can unblock a whole chain, including nodes listed before their dependencies.
 		for (const dependent of s.nodes)
 			if (dependent.status === "blocked") {
@@ -473,25 +595,31 @@ export class OrchestrationService implements OrchestratorService {
 				delete dependent.timestamps.blocked
 			}
 		this.blockFailedDependencies(s)
-		delete n.error
-		await this.persist(s)
-		await this.dispatch(id)
 	}
-	async cancelNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
+
+	cancelNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
+		return this.enqueueCompletion(id, () => this.stopNode(id, nodeId, expectedRootTaskId, reason))
+	}
+
+	private async stopNode(id: string, nodeId: string, expectedRootTaskId: string, reason?: string) {
 		const s = await this.require(id, expectedRootTaskId, true)
 		const n = s.nodes.find((node) => node.nodeId === nodeId)
 		if (!n) throw new Error("Unknown orchestration node")
 		if (terminalRun.has(s.run.status) || terminalNode.has(n.status)) return
-		if (n.status !== "running") throw new Error("Node cannot be canceled in its current state")
-		const key = workerKey(id, nodeId)
-		const handle = this.handles.get(key)
-		if (!handle) throw new Error("Node execution is not available for cancellation")
-		await handle.cancel(reason ?? "Canceled")
-		if (n.status !== "running") return
-		this.clearWatchdog(key)
-		this.handles.delete(key)
-		await handle.dispose?.()
-		reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
+		if (n.status === "running") {
+			const key = workerKey(id, nodeId)
+			const handle = this.handles.get(key)
+			if (!handle) throw new Error("Node execution is not available for cancellation")
+			await handle.cancel(reason ?? "Canceled")
+			if (n.status !== "running") return
+			this.clearWatchdog(key)
+			this.handles.delete(key)
+			await handle.dispose?.()
+			if (terminalRun.has(s.run.status)) return
+			reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
+		} else if (n.status !== "planned" && n.status !== "needs_rework") {
+			throw new Error("Node cannot be canceled in its current state")
+		}
 		n.status = "canceled"
 		n.timestamps.canceled = Date.now()
 		n.error = { code: "canceled", message: reason ?? "Canceled", recoverable: false }
@@ -511,7 +639,7 @@ export class OrchestrationService implements OrchestratorService {
 			`node:${id}:${nodeId}:${n.attempt}:canceled`,
 		)
 		await this.persist(s)
-		if (!terminalRun.has(s.run.status)) await this.dispatch(id)
+		if (!terminalRun.has(s.run.status)) await this.dispatchReady(id)
 	}
 	async cancel(id: string, expectedRootTaskId: string, reason?: string) {
 		const s = await this.require(id, expectedRootTaskId, true)
@@ -599,20 +727,37 @@ export class OrchestrationService implements OrchestratorService {
 		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		const timeoutMs = s.run.settingsSnapshot.timeoutMs
 		if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return
-		const timer = setTimeout(async () => {
+		const started = Date.now()
+		const check = async () => {
 			this.watchdogs.delete(workerKey(s.run.runId, n.nodeId))
 			if (n.status !== "running" || !s.run.activeNodeIds.includes(n.nodeId)) return
+			if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
+			const idleMs = handle.idleMs ?? Date.now() - started - (handle.pausedMs ?? 0)
+			const remaining = timeoutMs - idleMs
+			if (remaining > 0) {
+				this.watchdogs.set(workerKey(s.run.runId, n.nodeId), setTimeout(check, Math.max(remaining, 100)))
+				return
+			}
 			try {
+				console.warn("[Orchestration] Worker inactivity timeout", {
+					runId: s.run.runId,
+					nodeId: n.nodeId,
+					taskId: handle.taskId,
+					idleMs,
+					timeoutMs,
+				})
 				await handle.cancel("orchestration timeout")
 				if (this.getWorkerHandle(s.run.runId, n.nodeId) !== handle) return
 				await handle.dispose?.()
 				this.handles.delete(workerKey(s.run.runId, n.nodeId))
 				await this.failNode(s, n, {
 					code: "timeout",
-					message: `Node produced no child event within ${timeoutMs}ms`,
+					message: `Worker stopped after ${timeoutMs} ms without activity`,
 					recoverable: true,
 				})
+				this.blockFailedDependencies(s)
 				await this.persist(s)
+				await this.dispatch(s.run.runId)
 			} catch (error) {
 				s.run.status = "failed"
 				s.run.error = {
@@ -622,7 +767,8 @@ export class OrchestrationService implements OrchestratorService {
 				}
 				await this.persist(s)
 			}
-		}, timeoutMs)
+		}
+		const timer = setTimeout(check, timeoutMs)
 		this.watchdogs.set(workerKey(s.run.runId, n.nodeId), timer)
 	}
 	private clearWatchdog(nodeId: string) {
@@ -650,7 +796,7 @@ export class OrchestrationService implements OrchestratorService {
 		await this.saveEvent(
 			s,
 			"nodeStatusChanged",
-			{ status: n.status, error },
+			{ nodeId: n.nodeId, status: n.status, error },
 			`node:${n.runId}:${n.nodeId}:${n.attempt}:failed`,
 		)
 	}
@@ -709,14 +855,20 @@ export class OrchestrationService implements OrchestratorService {
 				{ nodeId: n.nodeId, finding },
 				`finding:${s.run.runId}:${n.nodeId}:${finding.id}`,
 			)
-		if (reviewBlocks({ policy: s.run.settingsSnapshot.reviewPolicy, findings: result.findings })) {
-			if (n.attempt >= n.maxAttempts)
+		// A worker's own findings are evidence for the coordinator, not an independent review.
+		const findings = s.run.toolCallId
+			? result.findings.filter((f) => f.provenance.source !== "worker")
+			: result.findings
+		if (reviewBlocks({ policy: s.run.settingsSnapshot.reviewPolicy, findings })) {
+			if (s.run.toolCallId || n.attempt >= n.maxAttempts)
 				return this.failNode(
 					s,
 					n,
 					{
-						code: "review_rework_exhausted",
-						message: "Review findings exceed the bounded rework limit",
+						code: s.run.toolCallId ? "review_blocked" : "review_rework_exhausted",
+						message: s.run.toolCallId
+							? "Review findings require a coordinator decision"
+							: "Review findings exceed the bounded rework limit",
 						recoverable: false,
 					},
 					false,
@@ -752,9 +904,16 @@ export class OrchestrationService implements OrchestratorService {
 			s.pendingApproval === "plan"
 		)
 			return
-		// Shared workers write directly. There is no patch to approve or Git operation to run.
+		// Shared workers write directly. An isolated worker can also return just a report.
+		// In both cases there is no patch to approve or Git operation to run.
 		for (const node of s.nodes) {
-			if (node.workspaceMode !== "shared" || node.status !== "ready_to_integrate") continue
+			if (node.status !== "ready_to_integrate") continue
+			const reportOnly =
+				node.workspaceMode === "isolated" &&
+				node.outputContract?.status === "completed" &&
+				node.outputContract.filesChanged.length === 0 &&
+				node.artifactRefs.length === 0
+			if (node.workspaceMode !== "shared" && !reportOnly) continue
 			assertNodeTransition(node.status, "integrated")
 			node.status = "integrated"
 			node.timestamps.integrated = Date.now()
@@ -878,12 +1037,17 @@ export class OrchestrationService implements OrchestratorService {
 		}
 		s.events.push(event)
 		await this.persistence.save(s, event)
-		await this.publish?.(event)
+		try {
+			await this.publish?.(event)
+		} finally {
+			this.settleBatch(s)
+		}
 	}
 	private async persist(s: OrchestrationSnapshot) {
 		s.run.updatedAt = Date.now()
 		s.capturedAt = Date.now()
 		await this.persistence.save(s)
+		this.settleBatch(s)
 	}
 	private async require(id: string, expectedRootTaskId?: string, enforceOwnership = false) {
 		let s = this.snapshots.get(id)
@@ -924,8 +1088,17 @@ export class OrchestrationService implements OrchestratorService {
 	 * Special case: "." overlaps with everything.
 	 */
 	private pathsOverlap(path1: string, path2: string): boolean {
-		const norm1 = path1.replace(/\/$/, "")
-		const norm2 = path2.replace(/\/$/, "")
+		// Treat each glob as a claim on its static directory prefix.
+		const prefix = (scope: string) => {
+			const parts = scope
+				.replaceAll("\\", "/")
+				.split("/")
+				.filter((p) => p && p !== ".")
+			const wildcard = parts.findIndex((p) => /[!*?\[\]{}()]/.test(p))
+			return (wildcard < 0 ? parts : parts.slice(0, wildcard)).join("/") || "."
+		}
+		const norm1 = prefix(path1)
+		const norm2 = prefix(path2)
 
 		// "." overlaps with everything
 		if (norm1 === "." || norm2 === ".") return true

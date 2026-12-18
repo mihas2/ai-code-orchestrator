@@ -472,6 +472,94 @@ describe("attemptCompletionTool", () => {
 		})
 
 		describe("completion lifecycle", () => {
+			const finding = {
+				id: "filter",
+				severity: "minor",
+				message: "Review traffic type",
+				file: "src/report.ts",
+				line: 12,
+				acceptanceCriterionRef: "filter",
+			}
+			const report = JSON.stringify({
+				contractVersion: 1,
+				status: "completed",
+				summary: "Reviewed report",
+				filesRead: ["src/report.ts"],
+				filesChanged: [],
+				artifactRefs: [],
+				tests: [],
+				assumptions: [],
+				risks: [],
+				openQuestions: [],
+				nextActions: [],
+				findings: [finding],
+			})
+			const worker = () => {
+				const task: Partial<Task> = {
+					...mockTask,
+					workerPermissions: { allowWorkerCommands: false, allowWorkerMcp: false },
+					parentTaskId: "root",
+					setCompletionStatus: vi.fn(),
+					emit: vi.fn(),
+					say: vi.fn().mockResolvedValue(undefined),
+				}
+				return task as Task
+			}
+			const complete = (task: Task, result: string) =>
+				attemptCompletionTool.execute({ result }, task, {
+					askApproval: mockAskApproval,
+					handleError: mockHandleError,
+					pushToolResult: mockPushToolResult,
+					askFinishSubTaskApproval: mockAskFinishSubTaskApproval,
+					toolDescription: mockToolDescription,
+				})
+
+			it("delivers a valid DAG report immediately without asking to reopen the parent", async () => {
+				const task = worker()
+				await complete(task, report)
+				expect(mockPushToolResult).not.toHaveBeenCalled()
+				expect(task.ask).not.toHaveBeenCalled()
+				expect(mockAskFinishSubTaskApproval).not.toHaveBeenCalled()
+				expect(task.emit).toHaveBeenCalledWith(
+					AiCodeOrchestratorEventName.TaskCompleted,
+					"task_1",
+					expect.anything(),
+					expect.anything(),
+				)
+			})
+
+			it("requests one in-place repair for each concurrent worker before handing the result to the runtime", async () => {
+				const first = worker(),
+					second = worker()
+				const invalid = JSON.stringify(finding)
+				await Promise.all([complete(first, invalid), complete(second, invalid)])
+				expect(mockPushToolResult).toHaveBeenCalledTimes(2)
+				expect(mockPushToolResult).toHaveBeenCalledWith(expect.stringContaining("findings[]"))
+				for (const task of [first, second]) {
+					expect(task.emit).not.toHaveBeenCalled()
+					expect(task.setCompletionStatus).not.toHaveBeenCalled()
+					expect(task.say).not.toHaveBeenCalled()
+				}
+
+				await complete(first, report)
+				expect(first.emit).toHaveBeenCalledTimes(1)
+				expect(first.say).toHaveBeenCalledWith("completion_result", report, undefined, false)
+
+				// Exhaustion must reach the runtime's strict validator, not loop indefinitely.
+				await complete(second, invalid)
+				expect(second.emit).toHaveBeenCalledTimes(1)
+				expect(second.say).toHaveBeenCalledWith("completion_result", invalid, undefined, false)
+				expect(mockPushToolResult).toHaveBeenCalledTimes(2)
+				expect(mockHandleError).not.toHaveBeenCalled()
+			})
+
+			it("serializes an object-valued report received from a proxy", async () => {
+				const task = worker()
+				await complete(task, JSON.parse(report))
+				expect(task.say).toHaveBeenCalledWith("completion_result", report, undefined, false)
+				expect(mockPushToolResult).not.toHaveBeenCalled()
+			})
+
 			it("emits TaskCompleted only when completion is accepted", async () => {
 				const block: AttemptCompletionToolUse = {
 					type: "tool_use",

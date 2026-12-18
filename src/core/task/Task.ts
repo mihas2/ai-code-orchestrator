@@ -91,6 +91,7 @@ import { getTaskDirectoryPath } from "../../utils/storage"
 // prompts
 import { formatResponse } from "../prompts/responses"
 import { SYSTEM_PROMPT } from "../prompts/system"
+import { coordinatorTaskTool } from "../prompts/tools/native-tools/new_task"
 import { buildNativeToolsArrayWithRestrictions } from "./build-tools"
 
 // core modules
@@ -124,6 +125,7 @@ import {
 	checkpointDiff,
 } from "../checkpoints"
 import { processUserContentMentions } from "../mentions/processUserContentMentions"
+import { redactResultSecrets } from "../orchestration/resultContract"
 import { getMessagesSinceLastSummary, summarizeConversation, getEffectiveApiHistory } from "../condense"
 import { MessageQueueService } from "../message-queue/MessageQueueService"
 import { AutoApprovalHandler, checkAutoApproval } from "../auto-approval"
@@ -137,7 +139,7 @@ const FORCED_CONTEXT_REDUCTION_PERCENT = 75 // Keep 75% of context (remove 25%) 
 const MAX_CONTEXT_WINDOW_RETRIES = 3 // Maximum retries for context window errors
 
 /**
- * Non-streaming native tool calls that fail to parse still need a tool_use
+ * Native tool calls that fail to parse still need a tool_use
  * block, otherwise the model never receives a tool_result for that id.
  */
 export function unparsedNativeToolCallFallback(name: string, id: string): ToolUse {
@@ -152,6 +154,8 @@ export function unparsedNativeToolCallFallback(name: string, id: string): ToolUs
 }
 
 export interface TaskOptions extends CreateTaskOptions {
+	orchestrationRoot?: boolean
+	onWorkerAsk?: () => void
 	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean; worktreeRoot?: string }>
 	provider: ClineProvider
 	apiConfiguration: ProviderSettings
@@ -177,6 +181,7 @@ export interface TaskOptions extends CreateTaskOptions {
 
 export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	readonly workerPermissions?: TaskOptions["workerPermissions"]
+	private readonly onWorkerAsk?: () => void
 	readonly taskId: string
 	readonly rootTaskId?: string
 	readonly parentTaskId?: string
@@ -483,14 +488,13 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	didToolFailInCurrentTurn = false
 	didCompleteReadingStream = false
 	private _started = false
+	readonly orchestrationRoot: boolean
 	private completionStatus: TaskCompletionStatus = TaskCompletionStatus.RUNNING
 	// No streaming parser is required.
 	assistantMessageParser?: undefined
 	private providerProfileChangeListener?: (config: { name: string; provider?: string }) => void
 	private readonly isRoleSpecificConfig: boolean
 
-	// Native tool call streaming state (track which index each tool is at)
-	private streamingToolCallIndices: Map<string, number> = new Map()
 	// ts of the partial ask created for a specific native tool call.
 	// Streaming replaces the ToolUse object, so the link cannot live on the block.
 	private partialAskTsByToolCallId: Map<string, number> = new Map()
@@ -534,6 +538,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		taskMode,
 		rootTask,
 		parentTask,
+		onWorkerAsk,
+		orchestrationRoot = false,
 		workerPermissions,
 		taskNumber = -1,
 		onCreated,
@@ -600,6 +606,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		this.checkpointTimeout = checkpointTimeout
 
 		this.parentTask = parentTask
+		this.orchestrationRoot = orchestrationRoot && !this.parentTaskId && !parentTask && !workerPermissions
+		this.onWorkerAsk = onWorkerAsk
 		const inherited = parentTask?.workerPermissions
 		this.workerPermissions = workerPermissions
 			? {
@@ -1592,11 +1600,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		// The state is mutable if the message is complete and the task will
 		// block (via the `pWaitFor`).
 		const isBlocking = !(this.askResponse !== undefined || this.lastMessageTs !== askTs)
-		const isMessageQueued = !this.messageQueueService.isEmpty()
-		// Keep queued user messages intact during command_output asks. Those asks
-		// are terminal flow-control, not conversational turns.
-		const shouldDrainQueuedMessageForAsk = type !== "command_output"
+		// Coordinator feedback belongs to the next model turn. It must not grant
+		// tool permissions, answer a future question or undo an explicit Stop.
+		const shouldDrainQueuedMessageForAsk = type !== "command_output" && !this.orchestrationRoot
+		const isMessageQueued = !this.orchestrationRoot && !this.messageQueueService.isEmpty()
 		const isStatusMutable = !partial && isBlocking && !isMessageQueued && approval.decision === "ask"
+
+		// A timed follow-up is still interactive until its answer is actually submitted.
+		if (
+			isStatusMutable ||
+			(isBlocking && !isMessageQueued && type === "followup" && approval.decision === "timeout")
+		)
+			this.onWorkerAsk?.()
 
 		if (isStatusMutable) {
 			const statusMutationTimeout = 2_000
@@ -1655,7 +1670,22 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 		// Wait for askResponse to be set
 		await pWaitFor(
-			() => {
+			async () => {
+				if (this.abort) return true
+				// The presenter can ask about repetition before the stream is committed.
+				// Serialize compression with the reply, never with an in-flight API write.
+				if (
+					this.workerPermissions &&
+					(type === "mistake_limit_reached" || this.workerPause) &&
+					this.lastMessageTs === askTs &&
+					!this.isStreaming &&
+					(!this.didCompleteReadingStream || this.assistantMessageSavedToHistory)
+				) {
+					if (this.workerPause) await this.waitForWorkerResume()
+					if (this.workerCondense) await this.condenseWorkerAtBoundary()
+					if (this.abort) return true
+				}
+				if (this.workerPause && this.lastMessageTs === askTs) return false
 				if (this.askResponse !== undefined || this.lastMessageTs !== askTs) {
 					return true
 				}
@@ -1683,6 +1713,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			{ interval: 100 },
 		)
 
+		if (this.abort) {
+			timeouts.forEach((timeout) => clearTimeout(timeout))
+			throw new AskIgnoredError("aborted")
+		}
+
 		if (this.lastMessageTs !== askTs) {
 			// Could happen if we send multiple asks in a row i.e. with
 			// command_output. It's important that when we know an ask could
@@ -1709,6 +1744,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 		this.emit(AiCodeOrchestratorEventName.TaskAskResponded)
 		return result
+	}
+
+	respondToWorkerAsk(ts: number, response: ClineAskResponse, text?: string, executionId?: string): boolean {
+		if (!this.onWorkerAsk || this.abort || this.askResponse !== undefined || this.lastMessageTs !== ts) return false
+		const pending = this.clineMessages.find((m) => m.ts === ts && m.type === "ask" && !m.partial)
+		if (!pending) return false
+		if (pending.ask === "command_output") {
+			if (!executionId || this.terminalProcess?.executionId !== executionId || response === "messageResponse")
+				return false
+			void this.handleTerminalOperation(response === "yesButtonClicked" ? "continue" : "abort", executionId)
+		}
+		this.handleWebviewAskResponse(response, text)
+		return true
 	}
 
 	handleWebviewAskResponse(askResponse: ClineAskResponse, text?: string, images?: string[]) {
@@ -2027,10 +2075,120 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
+	// Never use the normal chat queue here: queued chat messages can approve a pending tool.
+	private readonly workerNotes: string[] = []
+	private workerCondenseError?: string
+	private workerPause?: "queued" | "paused"
+	private pausedSince?: number
+	private pausedTotal = 0
+
+	get workerPausedMs() {
+		return this.pausedTotal + (this.pausedSince === undefined ? 0 : Date.now() - this.pausedSince)
+	}
+
+	// Do not use the legacy isPaused flag: it exits the delegation loop.
+	async waitForWorkerResume() {
+		if (!this.workerPause || this.abort) return
+		this.workerPause = "paused"
+		this.pausedSince = Date.now()
+		try {
+			await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+			await pWaitFor(
+				async () => {
+					if (this.abort) return true
+					if (
+						this.workerCondense &&
+						!this.isStreaming &&
+						(!this.didCompleteReadingStream || this.assistantMessageSavedToHistory)
+					)
+						await this.condenseWorkerAtBoundary()
+					return !this.workerPause || this.abort
+				},
+				{ interval: 100 },
+			)
+		} finally {
+			this.pausedTotal += Date.now() - this.pausedSince
+			this.pausedSince = undefined
+		}
+	}
+
+	private workerCondense?: "queued" | "running"
+
+	get workerContext() {
+		if (!this.workerPermissions) return undefined
+		const { id, info } = this.api.getModel()
+		const usage = this.getTokenUsage()
+		return {
+			tokens: usage.contextTokens ?? 0,
+			tokensIn: usage.totalTokensIn ?? 0,
+			tokensOut: usage.totalTokensOut ?? 0,
+			window: info.contextWindow,
+			maxOutput: getModelMaxOutputTokens({ modelId: id, model: info, settings: this.apiConfiguration }),
+			condense: this.workerCondense,
+			condenseError: this.workerCondenseError,
+			pause: this.workerPause,
+			queued: this.workerNotes.length,
+		}
+	}
+
+	get hasWorkerNotes() {
+		return this.workerNotes.length > 0
+	}
+
+	queueWorkerAction(action: "note" | "condense" | "pause" | "resume", text?: string) {
+		if (!this.workerPermissions || this.abort || this.completionStatus !== TaskCompletionStatus.RUNNING)
+			return false
+		if (action === "pause") {
+			if (this.workerPause) return false
+			this.workerPause = "queued"
+			if (this.clineMessages.find((m) => m.ts === this.lastMessageTs)?.ask === "followup")
+				this.cancelAutoApprovalTimeout()
+		} else if (action === "resume") {
+			if (!this.workerPause) return false
+			this.workerPause = undefined
+		} else if (action === "condense") {
+			if (this.workerCondense) return false
+			this.workerCondense = "queued"
+		} else if (action === "note" && text?.trim()) {
+			this.workerNotes.push(text.trim())
+		} else return false
+		return true
+	}
+
+	private async condenseWorkerAtBoundary() {
+		if (this.workerCondense !== "queued" || this.abort) return
+		this.workerCondense = "running"
+		try {
+			await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+			await this.condenseContext()
+		} catch (error) {
+			if (!this.abort) {
+				this.workerCondenseError = redactResultSecrets(String(error)).slice(0, 2000)
+				await this.say(
+					"condense_context_error",
+					this.workerCondenseError,
+					undefined,
+					false,
+					undefined,
+					undefined,
+					{ isNonInteractive: true },
+				)
+			}
+		} finally {
+			this.workerCondense = undefined
+			if (!this.abort) await this.providerRef.deref()?.postStateToWebviewWithoutTaskHistory()
+		}
+	}
+
 	public async condenseContext(): Promise<void> {
-		// CRITICAL: Flush any pending tool results before condensing
-		// to ensure tool_use/tool_result pairs are complete in history
-		await this.flushPendingToolResultsToHistory()
+		// A paused worker may still be collecting tool results. Leave this turn
+		// intact so its tool_use IDs are paired with the real results on resume.
+		const workerBoundary = this.workerCondense === "running"
+		if (!workerBoundary) await this.flushPendingToolResultsToHistory()
+		const tail =
+			workerBoundary && this.apiConversationHistory.at(-1)?.role === "assistant"
+				? this.apiConversationHistory.slice(-1)
+				: []
 
 		const systemPrompt = await this.getSystemPrompt()
 
@@ -2087,7 +2245,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			errorDetails,
 			condenseId,
 		} = await summarizeConversation({
-			messages: this.apiConversationHistory,
+			messages: tail.length ? this.apiConversationHistory.slice(0, -1) : this.apiConversationHistory,
 			apiHandler: this.api,
 			systemPrompt,
 			taskId: this.taskId,
@@ -2099,7 +2257,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			cwd: this.cwd,
 			aicoIgnoreController: this.aicoIgnoreController,
 		})
+		if (this.abort) return
 		if (error) {
+			if (workerBoundary) this.workerCondenseError = redactResultSecrets(error).slice(0, 2000)
 			await this.say(
 				"condense_context_error",
 				error,
@@ -2111,7 +2271,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			)
 			return
 		}
-		await this.overwriteApiConversationHistory(messages)
+		await this.overwriteApiConversationHistory([...messages, ...tail])
+		if (workerBoundary) this.workerCondenseError = undefined
 
 		const contextCondense: ContextCondense = {
 			summary,
@@ -2332,6 +2493,152 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 		}
 	}
 
+	/** One tool-free planner request. Keep the parent chat usable while workers run. */
+	public async requestOrchestrationPlan(
+		goal: string,
+		prompt: string,
+		continuation?: { text?: string; images?: string[] },
+	): Promise<string> {
+		if (this.abort || this.isStreaming || (this._started && !continuation)) throw new Error("Planner unavailable")
+		this._started = true
+		const images = continuation ? continuation.images : this.metadata.images
+		const content = continuation && !continuation.text ? "[TASK RESUMPTION] Continue the unfinished work." : goal
+		await this.addToApiConversationHistory({
+			role: "user",
+			content: images?.length
+				? [{ type: "text", text: content }, ...formatResponse.imageBlocks(images)]
+				: content,
+		})
+		if (!continuation) await this.say("text", this.metadata.task ?? goal, images ?? undefined)
+		else if (continuation.text || images?.length) await this.say("user_feedback", continuation.text, images)
+		this.isInitialized = true
+		return this.streamOrchestrationPlan(prompt, images)
+	}
+
+	/** Each attempt records usage separately without replaying the user's turn. */
+	public async streamOrchestrationPlan(prompt: string, images?: string[]): Promise<string> {
+		if (this.abort || this.isStreaming) throw new Error("Planner unavailable")
+		const api = this.api
+		const { id: modelId, info } = api.getModel()
+		const provider = this.apiConfiguration.apiProvider
+		const apiProtocol = getApiProtocol(provider && !isRetiredProvider(provider) ? provider : undefined, modelId)
+		const request: ClineApiReqInfo = { apiProtocol, provider, modelId }
+		await this.say("api_req_started", JSON.stringify(request))
+		const row = this.clineMessages.at(-1)!
+		const system = [
+			"Plan the task using only the supplied context. Return only the requested JSON plan.",
+			"Delegate only work ready now. Never pre-plan tasks that depend on an unknown result.",
+			"Each objective must stand alone. Include only relevant symptoms, expected behavior, evidence and user constraints. Workers cannot see the parent conversation.",
+		].join(" ")
+		let raw = ""
+		let reasoning = ""
+		let input = 0
+		let output = 0
+		let cost: number | undefined
+		this.isStreaming = true
+		try {
+			const stream = api.createMessage(
+				system,
+				[
+					{
+						role: "user",
+						content: images?.length
+							? [{ type: "text", text: prompt }, ...formatResponse.imageBlocks(images)]
+							: prompt,
+					},
+				],
+				{
+					taskId: this.taskId,
+					mode: await this.getTaskMode(),
+					suppressPreviousResponseId: true,
+					store: false,
+				},
+			)
+			for await (const chunk of stream) {
+				if (this.abort) throw new Error("Planning canceled")
+				if (chunk.type === "error") throw new Error(chunk.message || chunk.error)
+				if (chunk.type === "text") raw += chunk.text
+				if (chunk.type === "reasoning" && chunk.text) {
+					reasoning += chunk.text
+					await this.say("reasoning", reasoning, undefined, true)
+				}
+				if (chunk.type === "usage") {
+					input += chunk.inputTokens
+					output += chunk.outputTokens
+					if (chunk.cacheReadTokens !== undefined)
+						request.cacheReads = (request.cacheReads ?? 0) + chunk.cacheReadTokens
+					if (chunk.cacheWriteTokens !== undefined)
+						request.cacheWrites = (request.cacheWrites ?? 0) + chunk.cacheWriteTokens
+					if (chunk.totalCost !== undefined) cost = chunk.totalCost
+				}
+			}
+			if (this.abort) throw new Error("Planning canceled")
+			// Some proxies omit usage. Never fail a valid plan because estimation failed.
+			if (!input && !output && !request.cacheReads && !request.cacheWrites) {
+				const estimate = (text: string) => api.countTokens([{ type: "text", text }]).catch(() => 0)
+				input = await estimate(system + "\n" + prompt)
+				output = await estimate(reasoning + raw)
+			}
+			return raw
+		} catch (error) {
+			request.cancelReason = this.abort ? "user_cancelled" : "streaming_failed"
+			request.streamingFailedMessage = error instanceof Error ? error.message : String(error)
+			throw error
+		} finally {
+			this.isStreaming = false
+			if (!this.abort) {
+				const calculate = apiProtocol === "anthropic" ? calculateApiCostAnthropic : calculateApiCostOpenAI
+				const usage = calculate(info, input, output, request.cacheWrites, request.cacheReads)
+				request.tokensIn = usage.totalInputTokens
+				request.tokensOut = usage.totalOutputTokens
+				request.cost = cost ?? usage.totalCost
+				row.text = JSON.stringify(request)
+				if (reasoning) await this.say("reasoning", reasoning, undefined, false)
+				await this.saveClineMessages()
+				await this.updateClineMessage(row)
+			}
+		}
+	}
+
+	/** The planner has no chat loop waiting for feedback. Re-enable the normal parent input. */
+	public async finishOrchestration(type: "completion_result" | "text" | "error", summary: string) {
+		if (this.abort) return
+		await this.overwriteApiConversationHistory([
+			...this.apiConversationHistory,
+			{ role: "assistant", content: summary, ts: Date.now() },
+		])
+		await this.say(type, summary)
+		// Waiting for the user must never hold the scheduler lock.
+		void this.ask(type === "completion_result" ? "resume_completed_task" : "resume_task")
+			.then((reply) => this.continueOrchestration(reply))
+			.catch((error) => {
+				if (!this.abort && !(error instanceof AskIgnoredError))
+					console.error("Orchestration follow-up failed", error)
+			})
+	}
+
+	private async continueOrchestration({
+		response,
+		text,
+		images,
+	}: {
+		response: ClineAskResponse
+		text?: string
+		images?: string[]
+	}) {
+		if (this.abort || (response !== "yesButtonClicked" && response !== "messageResponse")) return
+		await this.providerRef
+			.deref()
+			?.runOrchestrationTurn(this, response === "messageResponse" ? { text, images } : {})
+	}
+
+	/** The runtime owns the worker loop and observes failures instead of logging and waiting for a timeout. */
+	public async runWorker(): Promise<void> {
+		if (!this.workerPermissions || this._started) throw new Error("Expected an unstarted worker")
+		this._started = true
+		await this.startTask(this.metadata.task ?? undefined, this.metadata.images ?? undefined)
+	}
+
 	private async startTask(task?: string, images?: string[]): Promise<void> {
 		try {
 			// `conversationHistory` (for API) and `clineMessages` (for webview)
@@ -2467,6 +2774,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 			const { response, text, images } = await this.ask(askType) // Calls `postStateToWebview`.
 
+			// Resume the same native conversation. Interrupted new_task calls are
+			// reconciled with persisted worker reports below before asking the model again.
+
 			let responseText: string | undefined
 			let responseImages: string[] | undefined
 
@@ -2518,6 +2828,16 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							tool_use_id: block.id,
 							content: "Task was interrupted before this tool call could be completed.",
 						}))
+						if (this.orchestrationRoot) {
+							for (const block of toolUseBlocks) {
+								if (block.name !== "new_task") continue
+								const report = await this.providerRef.deref()?.recoverDelegation(this, block.id)
+								if (this.abort) return
+								if (report)
+									toolResponses.find((response) => response.tool_use_id === block.id)!.content =
+										report
+							}
+						}
 						modifiedApiConversationHistory = [...existingApiConversationHistory] // no changes
 						modifiedOldUserContent = [...toolResponses]
 					} else {
@@ -3094,6 +3414,27 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const shouldAddUserMessage =
 				((currentItem.retryAttempt ?? 0) === 0 && !isEmptyUserContent) || currentItem.userMessageWasRemoved
 			if (shouldAddUserMessage) {
+				if (this.orchestrationRoot) {
+					const pending = this.messageQueueService.messages.length
+					for (let i = 0; i < pending; i++) {
+						const note = this.messageQueueService.dequeueMessage()
+						if (!note) break
+						const blocks = [
+							{ type: "text" as const, text: "<user_message>\n" + note.text + "\n</user_message>" },
+							...formatResponse.imageBlocks(note.images ?? []),
+						]
+						currentUserContent.push(...blocks)
+						finalUserContent.push(...blocks)
+						await this.say("user_feedback", note.text, note.images)
+					}
+				}
+				// Deliver worker guidance once after tool results, outside mention and slash command parsing.
+				for (const note of this.workerNotes.splice(0)) {
+					const block = { type: "text" as const, text: "<user_message>\n" + note + "\n</user_message>" }
+					currentUserContent.push(block)
+					finalUserContent.push(block)
+					await this.say("user_feedback", note)
+				}
 				await this.addToApiConversationHistory({ role: "user", content: finalUserContent })
 			}
 
@@ -3210,14 +3551,47 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				this.didToolFailInCurrentTurn = false
 				this.presentAssistantMessageLocked = false
 				this.presentAssistantMessageHasPendingUpdates = false
-				// No legacy text-stream tool parser.
-				this.streamingToolCallIndices.clear()
 				this.clearPartialAskBindings()
-				// Clear any leftover streaming tool call state from previous interrupted streams
-				NativeToolCallParser.clearAllStreamingToolCalls()
-				NativeToolCallParser.clearRawChunkState()
+				// Indices and tool IDs are only unique within one response. Another worker
+				// can start, retry or finish a response while this one is still streaming.
+				const toolParser = new NativeToolCallParser()
+				const streamingToolCallIndices = new Map<string, number>()
+				const finishToolCall = (id: string) => {
+					const index = streamingToolCallIndices.get(id)
+					if (index === undefined) return
+					const preview = this.assistantMessageContent[index]
+					const parsed = toolParser.finalizeStreamingToolCall(id)
+					if (parsed) {
+						this.assistantMessageContent[index] = { ...parsed, id }
+					} else if (preview?.type === "tool_use") {
+						// Partial JSON recovery is for display only. Never run a preview.
+						this.assistantMessageContent[index] = unparsedNativeToolCallFallback(preview.name, id)
+					}
+					streamingToolCallIndices.delete(id)
+					this.userMessageContentReady = false
+					this.presentAssistantMessageDetached()
+				}
 
 				await this.diffViewProvider.reset()
+
+				// The previous tool results are now in history and the streaming buffers are empty.
+				if (this.workerCondense) await this.condenseWorkerAtBoundary()
+				while (this.workerPause && !this.abort) {
+					await this.waitForWorkerResume()
+					if (this.abort) return false
+					// The user turn was already saved before this boundary.
+					const notes = this.workerNotes.splice(0)
+					if (notes.length) {
+						await this.addToApiConversationHistory({
+							role: "user",
+							content: notes.map((text) => ({
+								type: "text" as const,
+								text: "<user_message>\n" + text + "\n</user_message>",
+							})),
+						})
+						for (const note of notes) await this.say("user_feedback", note)
+					}
+				}
 
 				// Cache model info once per API request to avoid repeated calls during streaming
 				// This is especially important for tools and background usage collection
@@ -3314,7 +3688,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							case "tool_call_partial": {
 								// Process raw tool call chunk through NativeToolCallParser
 								// which handles tracking, buffering, and emits events
-								const events = NativeToolCallParser.processRawChunk({
+								const events = toolParser.processRawChunk({
 									index: chunk.index,
 									id: chunk.id,
 									name: chunk.name,
@@ -3328,7 +3702,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										// Without this check, duplicate tool_use blocks with the same ID would
 										// be added to assistantMessageContent, causing API 400 errors:
 										// "tool_use ids must be unique"
-										if (this.streamingToolCallIndices.has(event.id)) {
+										if (streamingToolCallIndices.has(event.id)) {
 											console.warn(
 												`[Task#${this.taskId}] Ignoring duplicate tool_call_start for ID: ${event.id} (tool: ${event.name})`,
 											)
@@ -3336,7 +3710,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										}
 
 										// Initialize streaming in NativeToolCallParser
-										NativeToolCallParser.startStreamingToolCall(event.id, event.name as ToolName)
+										toolParser.startStreamingToolCall(event.id, event.name as ToolName)
 
 										// Before adding a new tool, finalize any preceding text block
 										// This prevents the text block from blocking tool presentation
@@ -3348,7 +3722,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 										// Track the index where this tool will be stored
 										const toolUseIndex = this.assistantMessageContent.length
-										this.streamingToolCallIndices.set(event.id, toolUseIndex)
+										streamingToolCallIndices.set(event.id, toolUseIndex)
 
 										// Create initial partial tool use
 										const partialToolUse: ToolUse = {
@@ -3367,14 +3741,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 										this.presentAssistantMessageDetached()
 									} else if (event.type === "tool_call_delta") {
 										// Process chunk using streaming JSON parser
-										const partialToolUse = NativeToolCallParser.processStreamingChunk(
-											event.id,
-											event.delta,
-										)
+										const partialToolUse = toolParser.processStreamingChunk(event.id, event.delta)
 
 										if (partialToolUse) {
 											// Get the index for this tool call
-											const toolUseIndex = this.streamingToolCallIndices.get(event.id)
+											const toolUseIndex = streamingToolCallIndices.get(event.id)
 											if (toolUseIndex !== undefined) {
 												// Store the ID for native protocol
 												;(partialToolUse as any).id = event.id
@@ -3387,49 +3758,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 											}
 										}
 									} else if (event.type === "tool_call_end") {
-										// Finalize the streaming tool call
-										const finalToolUse = NativeToolCallParser.finalizeStreamingToolCall(event.id)
-
-										// Get the index for this tool call
-										const toolUseIndex = this.streamingToolCallIndices.get(event.id)
-
-										if (finalToolUse) {
-											// Store the tool call ID
-											;(finalToolUse as any).id = event.id
-
-											// Get the index and replace partial with final
-											if (toolUseIndex !== undefined) {
-												this.assistantMessageContent[toolUseIndex] = finalToolUse
-											}
-
-											// Clean up tracking
-											this.streamingToolCallIndices.delete(event.id)
-
-											// Mark that we have new content to process
-											this.userMessageContentReady = false
-
-											// Present the finalized tool call
-											this.presentAssistantMessageDetached()
-										} else if (toolUseIndex !== undefined) {
-											// finalizeStreamingToolCall returned null (malformed JSON or missing args)
-											// Mark the tool as non-partial so it's presented as complete, but execution
-											// will be short-circuited in presentAssistantMessage with a structured tool_result.
-											const existingToolUse = this.assistantMessageContent[toolUseIndex]
-											if (existingToolUse && existingToolUse.type === "tool_use") {
-												existingToolUse.partial = false
-												// Ensure it has the ID for native protocol
-												;(existingToolUse as any).id = event.id
-											}
-
-											// Clean up tracking
-											this.streamingToolCallIndices.delete(event.id)
-
-											// Mark that we have new content to process
-											this.userMessageContentReady = false
-
-											// Present the tool call - validation will handle missing params
-											this.presentAssistantMessageDetached()
-										}
+										finishToolCall(event.id)
 									}
 								}
 								break
@@ -3735,64 +4064,21 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				// Finalize any remaining streaming tool calls that weren't explicitly ended
 				// This is critical for MCP tools which need tool_call_end events to be properly
 				// converted from ToolUse to McpToolUse via finalizeStreamingToolCall()
-				const finalizeEvents = NativeToolCallParser.finalizeRawChunks()
-				for (const event of finalizeEvents) {
-					if (event.type === "tool_call_end") {
-						// Finalize the streaming tool call
-						const finalToolUse = NativeToolCallParser.finalizeStreamingToolCall(event.id)
-
-						// Get the index for this tool call
-						const toolUseIndex = this.streamingToolCallIndices.get(event.id)
-
-						if (finalToolUse) {
-							// Store the tool call ID
-							;(finalToolUse as any).id = event.id
-
-							// Get the index and replace partial with final
-							if (toolUseIndex !== undefined) {
-								this.assistantMessageContent[toolUseIndex] = finalToolUse
-							}
-
-							// Clean up tracking
-							this.streamingToolCallIndices.delete(event.id)
-
-							// Mark that we have new content to process
-							this.userMessageContentReady = false
-
-							// Present the finalized tool call
-							this.presentAssistantMessageDetached()
-						} else if (toolUseIndex !== undefined) {
-							// finalizeStreamingToolCall returned null (malformed JSON or missing args)
-							// We still need to mark the tool as non-partial so it gets executed
-							// The tool's validation will catch any missing required parameters
-							const existingToolUse = this.assistantMessageContent[toolUseIndex]
-							if (existingToolUse && existingToolUse.type === "tool_use") {
-								existingToolUse.partial = false
-								// Ensure it has the ID for native protocol
-								;(existingToolUse as any).id = event.id
-							}
-
-							// Clean up tracking
-							this.streamingToolCallIndices.delete(event.id)
-
-							// Mark that we have new content to process
-							this.userMessageContentReady = false
-
-							// Present the tool call - validation will handle missing params
-							this.presentAssistantMessageDetached()
-						}
-					}
+				for (const event of toolParser.finalizeRawChunks()) {
+					if (event.type === "tool_call_end") finishToolCall(event.id)
 				}
 
-				// IMPORTANT: Capture partialBlocks AFTER finalizeRawChunks() to avoid double-presentation.
-				// Tools finalized above are already presented, so we only want blocks still partial after finalization.
-				const partialBlocks = this.assistantMessageContent.filter((block) => block.partial)
-				partialBlocks.forEach((block) => (block.partial = false))
-
-				// Can't just do this b/c a tool could be in the middle of executing.
-				// this.assistantMessageContent.forEach((e) => (e.partial = false))
-
-				// No legacy streaming parser to finalize.
+				// Any tool still partial here never received a matching end event.
+				let hadPartialBlocks = false
+				for (const [index, block] of this.assistantMessageContent.entries()) {
+					if (!block.partial) continue
+					hadPartialBlocks = true
+					if (block.type === "tool_use") {
+						this.assistantMessageContent[index] = unparsedNativeToolCallFallback(block.name, block.id ?? "")
+					} else {
+						block.partial = false
+					}
+				}
 
 				// Note: updateApiReqMsg() is now called from within drainStreamInBackgroundToFindAllUsage
 				// to ensure usage data is captured even when the stream is interrupted. The background task
@@ -3962,7 +4248,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				// NOTE: This MUST happen AFTER saving the assistant message to API history.
 				// When new_task is in the batch, it triggers delegation which calls flushPendingToolResultsToHistory().
 				// If the assistant message isn't saved yet, tool_results would appear before tool_use blocks.
-				if (partialBlocks.length > 0) {
+				if (hadPartialBlocks) {
 					// If there is content to update then it will complete and
 					// update `this.userMessageContentReady` to true, which the
 					// boundary below awaits (with no timeout - see the
@@ -4821,7 +5107,11 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				modelInfo,
 				includeAllToolsWithRestrictions: supportsAllowedFunctionNames,
 			})
-			allTools = toolsResult.tools
+			allTools = this.orchestrationRoot
+				? toolsResult.tools.map((tool) =>
+						tool.type === "function" && tool.function.name === "new_task" ? coordinatorTaskTool : tool,
+					)
+				: toolsResult.tools
 			allowedFunctionNames = toolsResult.allowedFunctionNames
 		}
 

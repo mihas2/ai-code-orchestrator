@@ -34,6 +34,39 @@ afterEach(() => {
 })
 
 describe("ResultContract scope enforcement", () => {
+	it("retains a supporting test read outside the planned sources without granting write access", () => {
+		const cwd = mkdtempSync(path.join(os.tmpdir(), "worker-report-"))
+		tempDirectories.push(cwd)
+		const test = "tests/Api/StatusCest.php"
+		mkdirSync(path.join(cwd, "tests/Api"), { recursive: true })
+		writeFileSync(path.join(cwd, test), "test")
+		const report = (filesChanged: string[], exclude: string[] = [], read = test) =>
+			extractResultContract({
+				completionMessages: [
+					{
+						type: "say",
+						say: "completion_result",
+						text: JSON.stringify({ ...valid, filesRead: [read], filesChanged }),
+					},
+				],
+				fileScopes: { include: ["src/**"], exclude },
+				cwd,
+				persistTranscript: false,
+				allowSupplementalReads: true,
+			})
+		const { result } = report([])
+		expect(result.filesRead).toEqual([test])
+		expect(result.risks.join(" ")).toContain(test)
+		expect(result.summary).toBe(valid.summary)
+		expect(() => report([test])).toThrow("filesChanged")
+		expect(() => report([], ["tests/**"])).toThrow("filesRead (excluded)")
+		expect(() => report([], [], "tests/missing.php")).toThrow("filesRead")
+		expect(() => report([], [], "..")).toThrow("filesRead")
+		expect(() => report([], [], "../outside.php")).toThrow("filesRead")
+		symlinkSync(path.join(cwd, "tests"), path.join(cwd, "alias"), "junction")
+		expect(() => report([], ["tests/**"], "alias/Api/StatusCest.php")).toThrow("filesRead")
+	})
+
 	it("uses glob semantics instead of treating ** as a directory prefix", () => {
 		expect(() =>
 			extract("/workspace", { ...valid, filesRead: ["src/private/secret.ts"] }, ["src/**/generated.ts"]),

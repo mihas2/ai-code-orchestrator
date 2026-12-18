@@ -27,6 +27,81 @@ const extract = (text: string, options: { persistTranscript?: boolean; write?: s
 	})
 
 describe("ResultContract extraction", () => {
+	const finding = {
+		id: "traffic-filter",
+		severity: "minor",
+		message: "Traffic type is set here",
+		file: "src/a.ts",
+		line: 12,
+		acceptanceCriterionRef: "filter",
+	}
+
+	it("keeps all review findings in the outer report, including quoted braces", () => {
+		const report = { ...valid, summary: 'Found "{" and }', findings: [finding, { ...finding, id: "another" }] }
+		expect(extract("Review\n" + JSON.stringify(report)).result).toEqual(report)
+	})
+
+	it("keeps all three findings but drops extra model metadata before returning them to the parent", () => {
+		const findings = ["one", "two", "three"].map((id) => ({ ...finding, id }))
+		const report = {
+			...valid,
+			findings: findings.map((item) => ({
+				...item,
+				confidence: 0.9,
+				category: "logic",
+				nodeId: "untrusted",
+				metadata: { source: "review" },
+			})),
+		}
+		expect(extract(JSON.stringify(report)).result).toEqual({ ...valid, findings })
+	})
+
+	it("still validates known finding fields and rejects unexpected report and test fields", () => {
+		const findings = [{ ...finding, severity: "unknown", confidence: 1 }]
+		expect(() => extract(JSON.stringify({ ...valid, findings }))).toThrow("findings[0].severity")
+		expect(() => extract(JSON.stringify({ ...valid, extra: true }))).toThrow("report: unexpected fields")
+		const tests = [{ ...valid.tests[0], extra: true }]
+		expect(() => extract(JSON.stringify({ ...valid, tests }))).toThrow("tests[0]: unexpected fields")
+	})
+
+	it("reports the actual invalid field instead of replacing it with the last finding's schema error", () => {
+		const report = { ...valid, findings: [{ ...finding, line: "12" }, finding] }
+		expect(() => extract(JSON.stringify(report))).toThrow(/findings\[0\]\.line/)
+		expect(() => extract(JSON.stringify({ ...valid, tests: undefined, findings: [finding] }))).toThrow(
+			/tests: Required/,
+		)
+	})
+
+	it("does not mistake a standalone finding, an array or a nested example for a completed report", () => {
+		for (const text of [JSON.stringify(finding), JSON.stringify([finding]), JSON.stringify(["example", valid])]) {
+			expect(() => extract(text)).toThrow(/findings/)
+		}
+		expect(() => extract(JSON.stringify({ example: valid }))).toThrow("result_contract_invalid")
+		expect(() => extract(JSON.stringify({ ...valid, findings: [finding] }).slice(0, -1))).toThrow(/JSON/)
+	})
+
+	it("does not reuse a previous valid report when the final completion is invalid", () => {
+		expect(() =>
+			extractResultContract({
+				completionMessages: [{ type: "say", say: "completion_result", text: JSON.stringify(finding) }],
+				apiHistory: [{ role: "assistant", content: JSON.stringify(valid) }],
+				fileScopes: { include: ["src"], exclude: [] },
+				cwd: "/workspace",
+				persistTranscript: false,
+			}),
+		).toThrow("result_contract_invalid")
+	})
+
+	it("uses the last report in prose and never falls back to an earlier success on schema or scope errors", () => {
+		const earlier = JSON.stringify(valid)
+		const final = { ...valid, status: "failed", summary: "Not finished" }
+		expect(extract(earlier + "\nFinal: " + JSON.stringify(final)).result).toEqual(final)
+		expect(() => extract(earlier + "\n" + JSON.stringify({ ...final, summary: null }))).toThrow(/summary/)
+		expect(() => extract(earlier + "\n" + JSON.stringify({ ...final, filesRead: ["../outside"] }))).toThrow(
+			"scope_violation",
+		)
+	})
+
 	it("extracts a valid contract and snapshots metadata", () => {
 		const output = extract(JSON.stringify(valid))
 		expect(output.result).toEqual(valid)
@@ -37,7 +112,7 @@ describe("ResultContract extraction", () => {
 	})
 
 	it("handles fenced JSON surrounded by prose", () => {
-		const output = extract(`Done.\n\n\`\`\`json\n${JSON.stringify(valid)}\n\`\`\`\nThanks.`)
+		const output = extract(`Done.\n\n\`\`\`json\n${JSON.stringify(valid)}\n\`\`\`\nThanks. [1]`)
 		expect(output.result.summary).toBe("Implemented safely")
 	})
 
