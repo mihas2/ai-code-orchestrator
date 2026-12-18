@@ -269,6 +269,7 @@ export interface ArtifactDescriptor {
 }
 export type ReviewSeverity = "blocker" | "major" | "minor" | "note"
 export interface FindingProvenance {
+	source?: "worker" | "reviewer"
 	artifactRefs: string[]
 	conflictRefs: string[]
 	reviewer?: string
