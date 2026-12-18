@@ -160,6 +160,49 @@ function setup(instant = false) {
 }
 
 describe("Independent orchestration workers", () => {
+	it("returns a code worker's major finding through new_task with completion review enabled", async () => {
+		const { provider, root, workers } = setup()
+		Object.assign(root, { orchestrationRoot: true })
+		Object.assign(provider, { cancelRunOnAbort: new WeakMap() })
+		vi.spyOn(provider.contextProxy, "getValue").mockImplementation((key) =>
+			key === "orchestrationSettings" ? { ...settings, reviewPolicy: "completion" as const } : undefined,
+		)
+		const batch = provider.delegateWorkerBatch(
+			root as unknown as Task,
+			[{ mode: "code", message: "Diagnose the missing column" }],
+			"diagnose",
+		)
+		await vi.waitFor(() => expect(workers).toHaveLength(1))
+		const runId = provider.getWorkerOverview()!.runId
+		const service = await provider.getOrchestrationService()
+		await service.handleChildEvent({
+			runId,
+			nodeId: "n1",
+			status: "integrated",
+			attempt: 1,
+			idempotencyKey: "diagnosed",
+			result: {
+				contractVersion: 1,
+				status: "completed",
+				summary: "Found it",
+				filesRead: [],
+				filesChanged: [],
+				artifactRefs: [],
+				tests: [],
+				assumptions: [],
+				risks: [],
+				openQuestions: [],
+				nextActions: [],
+				findings: [{ id: "f", severity: "major", message: "Missing column" }],
+			},
+		})
+		const report = await batch
+		expect(report).toContain("Missing column")
+		expect(provider.getWorkerOverview()?.status).toBe("completed")
+		expect(await provider.recoverDelegation(root as unknown as Task, "diagnose")).toBe(report)
+		expect(workers).toHaveLength(1)
+	})
+
 	it("joins independent workers once and returns partial evidence to the parent without auto-finishing it", async () => {
 		const { provider, root, workers } = setup()
 		Object.assign(root, { orchestrationRoot: true })
