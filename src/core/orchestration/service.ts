@@ -855,7 +855,11 @@ export class OrchestrationService implements OrchestratorService {
 				{ nodeId: n.nodeId, finding },
 				`finding:${s.run.runId}:${n.nodeId}:${finding.id}`,
 			)
-		if (reviewBlocks({ policy: s.run.settingsSnapshot.reviewPolicy, findings: result.findings })) {
+		// A worker's own findings are evidence for the coordinator, not an independent review.
+		const findings = s.run.toolCallId
+			? result.findings.filter((f) => f.provenance.source !== "worker")
+			: result.findings
+		if (reviewBlocks({ policy: s.run.settingsSnapshot.reviewPolicy, findings })) {
 			if (s.run.toolCallId || n.attempt >= n.maxAttempts)
 				return this.failNode(
 					s,
