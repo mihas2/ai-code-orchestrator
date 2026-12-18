@@ -1665,6 +1665,7 @@ export class ClineProvider
 					(result.findings ?? []).map((finding) => ({
 						...finding,
 						provenance: {
+							source: "worker",
 							artifactRefs: [],
 							conflictRefs: [],
 							detectedAt: Date.now(),
