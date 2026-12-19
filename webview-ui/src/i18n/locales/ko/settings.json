@@ -999,6 +999,7 @@
 		"inheritPrimary": "기본 모델 상속",
 		"save": "역할 설정 저장",
 		"fields": {
+			"useWorkerWorktrees": "Git worktree로 에이전트 격리",
 			"maxParallelWorkers": "최대 병렬 워커 수",
 			"maxDepth": "최대 깊이",
 			"maxReworkAttempts": "최대 재작업 횟수",
