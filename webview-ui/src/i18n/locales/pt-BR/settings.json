@@ -999,6 +999,7 @@
 		"inheritPrimary": "Herdar modelo principal",
 		"save": "Salvar configurações das funções",
 		"fields": {
+			"useWorkerWorktrees": "Isolar agentes com worktrees do Git",
 			"maxParallelWorkers": "Máximo de workers paralelos",
 			"maxDepth": "Profundidade máxima",
 			"maxReworkAttempts": "Máximo de tentativas de retrabalho",
