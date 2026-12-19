@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import path from "path"
 import fs from "fs/promises"
 
@@ -46,6 +47,7 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 				return
 			}
 
+			assertWorkerWrite(task, relPath)
 			const accessAllowed = task.aicoIgnoreController?.validateAccess(relPath)
 
 			if (!accessAllowed) {
@@ -166,6 +168,7 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 				}
 
 				const didApprove = await askApproval("tool", completeMessage, toolProgressStatus, isWriteProtected)
+				if (didApprove) assertWorkerWrite(task, relPath)
 
 				if (!didApprove) {
 					return
@@ -211,6 +214,7 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 				}
 
 				const didApprove = await askApproval("tool", completeMessage, toolProgressStatus, isWriteProtected)
+				if (didApprove) assertWorkerWrite(task, relPath)
 
 				if (!didApprove) {
 					await task.diffViewProvider.revertChanges()
