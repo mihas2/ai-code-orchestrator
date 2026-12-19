@@ -53,6 +53,7 @@
 		"inheritPrimary": "Inherit primary model",
 		"save": "Save role settings",
 		"fields": {
+			"useWorkerWorktrees": "Isolate workers with Git worktrees",
 			"maxParallelWorkers": "Max parallel workers",
 			"maxDepth": "Max depth",
 			"maxReworkAttempts": "Max rework attempts",
