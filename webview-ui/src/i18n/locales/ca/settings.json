@@ -999,6 +999,7 @@
 		"inheritPrimary": "Hereta el model principal",
 		"save": "Desa la configuració del rol",
 		"fields": {
+			"useWorkerWorktrees": "Aïlla els agents amb worktrees de Git",
 			"maxParallelWorkers": "Màxim de treballadors simultanis",
 			"maxDepth": "Profunditat màxima",
 			"maxReworkAttempts": "Màxim d'intents de revisió",
