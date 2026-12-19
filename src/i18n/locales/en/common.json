@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Worker changes retained in {{path}}",
+		"shared": "Worktree unavailable. Workers share the project folder.",
+		"interrupted": "Worker interrupted. Check changes before retrying.",
+		"budget": "Worker budget exhausted.",
+		"storage": "Could not save the run. Check disk space and permissions.",
+		"apply": "{{tasks}} — {{files}} file(s). Apply and stage changes?",
+		"approve": "Apply",
+		"preview": "View patch",
+		"cancel": "Cancel run"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "A whole dev team of AI agents in your editor."
