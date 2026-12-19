@@ -90,8 +90,9 @@ import { sanitizeToolUseId } from "../../utils/tool-id"
 import { OrchestrationService } from "../orchestration/service"
 import { GitIntegrationAdapter } from "../orchestration/integrationAdapter"
 import { OrchestrationSynthesisAdapter, ReviewerAdapter } from "../orchestration/reviewerAdapter"
+import { FileOrchestrationPersistence, writeVerifiedBackup } from "../orchestration/filePersistence"
 import { GlobalStateOrchestrationPersistence } from "../orchestration/persistence"
-import { AgentRuntime, describeWorkers } from "../orchestration/agentRuntime"
+import { AgentRuntime, describeWorkers, historyRows } from "../orchestration/agentRuntime"
 import type { OrchestrationNode } from "../orchestration/types"
 import {
 	readyAssignments,
@@ -168,8 +169,13 @@ export class ClineProvider
 		{ childTaskId: string; task: Task; runtimeResumed: boolean }
 	>()
 	private delegationInProgress = new Set<string>()
-	private globalStateWriteThroughTimer: ReturnType<typeof setTimeout> | null = null
-	private static readonly GLOBAL_STATE_WRITE_THROUGH_DEBOUNCE_MS = 5000 // 5 seconds
+	private runStore?: FileOrchestrationPersistence | GlobalStateOrchestrationPersistence
+	private orchestrationStore() {
+		const base = this.contextProxy?.globalStorageUri?.fsPath
+		return (this.runStore ??= base
+			? new FileOrchestrationPersistence(base, this.context.globalState)
+			: new GlobalStateOrchestrationPersistence(this.context.globalState))
+	}
 	private pendingOperations: Map<string, PendingEditOperation> = new Map()
 	private static readonly PENDING_OPERATION_TIMEOUT_MS = 30000 // 30 seconds
 
@@ -204,12 +210,7 @@ export class ClineProvider
 		this.updateGlobalState("codebaseIndexModels", EMBEDDING_MODEL_PROFILES)
 
 		// Initialize the per-task file-based history store.
-		// The globalState write-through is debounced separately (not on every mutation)
-		// since per-task files are authoritative and globalState is only for downgrade compat.
 		this.taskHistoryStore = new TaskHistoryStore(this.contextProxy.globalStorageUri.fsPath, {
-			onWrite: async () => {
-				this.scheduleGlobalStateWriteThrough()
-			},
 			onExternalChange: () => {
 				// External reconcile updates are not local upserts, so reuse the
 				// existing full-history broadcast rather than a new message type.
@@ -363,6 +364,12 @@ export class ClineProvider
 				this.log("[initializeTaskHistoryStore] Migration complete")
 			}
 
+			const legacy = this.context.globalState.get<HistoryItem[]>("taskHistory")
+			if (Array.isArray(legacy) && legacy.every((item) => item?.id && this.taskHistoryStore.get(item.id))) {
+				await writeVerifiedBackup(this.contextProxy.globalStorageUri.fsPath, "legacy-history", legacy)
+				if (JSON.stringify(this.context.globalState.get("taskHistory")) === JSON.stringify(legacy))
+					await this.context.globalState.update("taskHistory", undefined)
+			}
 			this.taskHistoryStoreInitialized = true
 		} catch (error) {
 			this.log(`[initializeTaskHistoryStore] Error: ${error instanceof Error ? error.message : String(error)}`)
@@ -632,7 +639,6 @@ export class ClineProvider
 		this.customModesManager?.dispose()
 		this.taskHistoryStore.clearExternalChangeListener()
 		this.taskHistoryStore.dispose()
-		this.flushGlobalStateWriteThrough()
 		this.log("Disposed all disposables")
 		ClineProvider.activeInstances.delete(this)
 
@@ -1028,27 +1034,15 @@ export class ClineProvider
 		if (orchestrationRoot) {
 			try {
 				await this.restorePlannerHistory(historyItem.id)
-				const snapshot = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(
-					historyItem.id,
-				)
+				const snapshot = await this.orchestrationStore().latestForRoot(historyItem.id)
 				if (
 					snapshot?.run.rootTaskId === historyItem.id &&
 					["completed", "failed", "canceled"].includes(snapshot.run.status)
 				) {
 					this.archivedWorkers = describeWorkers(snapshot)
 					if (snapshot.run.toolCallId) {
-						for (const batch of new GlobalStateOrchestrationPersistence(this.context.globalState)
-							.batchesForRoot(historyItem.id)
-							.reverse()) {
-							if (batch.run.runId !== snapshot.run.runId)
-								this.archivedWorkers.nodes.push(
-									...describeWorkers(batch).nodes.map((node) => ({
-										...node,
-										previous: true,
-										id: batch.run.runId + ":" + node.id,
-									})),
-								)
-						}
+						const page = await this.historyPage(historyItem.id, snapshot.run.runId, 0)
+						this.archivedWorkers.nodes.push(...page.nodes)
 					}
 				}
 			} catch (error) {
@@ -1205,7 +1199,7 @@ export class ClineProvider
 	private replacingRunId?: string
 
 	private async restoreWorkerRun(root: Task, reply: { text?: string; images?: string[] }) {
-		const latest = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(root.taskId)
+		const latest = await this.orchestrationStore().latestForRoot(root.taskId)
 		if (!latest || ["completed", "failed", "canceled"].includes(latest.run.status)) return false
 		const service = await this.getOrchestrationService()
 		const snapshot = await service.getSnapshot(latest.run.runId)
@@ -1271,8 +1265,9 @@ export class ClineProvider
 			(await this.contextProxy.getValue("orchestrationSettings")) ??
 			(await import("@ai-code-orchestrator/types")).DEFAULT_ORCHESTRATION_SETTINGS
 		const settings = { ...configured }
-		const previous = new GlobalStateOrchestrationPersistence(this.context.globalState).batchesForRoot(root.taskId)
-		for (const { run } of previous) {
+		const previous = await this.orchestrationStore().headers(root.taskId)
+		for (const run of previous) {
+			if (!run.toolCallId) continue
 			if (!["completed", "failed", "canceled"].includes(run.status))
 				throw new Error("Previous delegation still active")
 			const usage = run.budget.used
@@ -1331,27 +1326,24 @@ export class ClineProvider
 	}
 
 	public async recoverDelegation(root: Task, toolCallId: string) {
-		const latest = new GlobalStateOrchestrationPersistence(this.context.globalState).latestForRoot(root.taskId)
+		const latest = await this.orchestrationStore().latestForRoot(root.taskId)
 		if (!latest || latest.run.toolCallId !== toolCallId) return undefined
 		if (["completed", "failed", "canceled"].includes(latest.run.status)) return batchReport(latest)
 		const service = await this.getOrchestrationService()
 		const snapshot = await service.getSnapshot(latest.run.runId)
 		if (root.abort || root !== this.getCurrentTask()) return undefined
-		const { runId, activeNodeIds } = snapshot.run
-		if (activeNodeIds.some((id) => !service.getWorkerHandle(runId, id))) {
-			await service.cancel(runId, root.taskId, "Interrupted before resume")
-			return batchReport(snapshot)
-		}
+		const { runId } = snapshot.run
 		this.trackOrchestration(root, service, runId)
 		try {
 			this.agentRuntime?.observe(snapshot)
 			await this.postStateToWebviewWithoutTaskHistory()
-			if (snapshot.run.status === "paused") await service.resume(runId)
-			if (snapshot.pendingApproval === "integration")
+			const hadApproval = snapshot.pendingApproval === "integration"
+			await service.resumeBatch(runId, root.taskId)
+			if (hadApproval && snapshot.pendingApproval === "integration")
 				void this.requestPatchApproval(snapshot, new GitIntegrationAdapter(this.cwd)).catch((error) =>
 					this.log(String(error)),
 				)
-			else if (!snapshot.pendingApproval) await service.dispatch(runId)
+
 			return batchReport(await service.joinBatch(runId, root.taskId))
 		} finally {
 			this.untrackOrchestration(root)
@@ -1596,20 +1588,7 @@ export class ClineProvider
 			this.log(
 				`[Orchestration executor] Profile id '${route.profileId}' lookup failed; retrying by name: ${error instanceof Error ? error.message : String(error)}`,
 			)
-			try {
-				selectedProfile = await this.providerSettingsManager.getProfile({
-					name: route.profileId,
-				})
-				if (!selectedProfile) throw new Error(`Profile '${route.profileId}' was not found by name`)
-			} catch (nameError) {
-				const activeProfileName = (await this.getState()).currentApiConfigName ?? "default"
-				this.log(
-					`[Orchestration executor] Profile '${route.profileId}' unavailable; using active profile '${activeProfileName}': ${nameError instanceof Error ? nameError.message : String(nameError)}`,
-				)
-				selectedProfile = await this.providerSettingsManager.getProfile({
-					name: activeProfileName,
-				})
-			}
+			selectedProfile = await this.providerSettingsManager.getProfile({ name: route.profileId })
 		}
 		if (!selectedProfile?.apiProvider) {
 			throw new Error(`Resolved orchestration route '${route.profileId}' has no usable provider profile`)
@@ -1641,6 +1620,31 @@ export class ClineProvider
 		)
 	}
 
+	private async historyPage(root: string, runId: string, offset: number) {
+		const store = this.orchestrationStore()
+		const headers = (await store.headers(root)).reverse().filter((h) => h.toolCallId && h.runId !== runId)
+		const nodes: ReturnType<typeof historyRows> = []
+		let total = 0
+		for (const h of headers) {
+			if (total + h.count > offset && nodes.length < 12) {
+				const batch = await store.load(h.runId)
+				if (batch && batch.run.rootTaskId === root) {
+					const start = Math.max(offset - total, 0)
+					nodes.push(...historyRows(batch).slice(start, start + 12 - nodes.length))
+				}
+			}
+			total += h.count
+		}
+		return { runId, offset, total, nodes }
+	}
+
+	public async sendWorkerHistory(runId: string, offset: number) {
+		const root = this.getCurrentTask()
+		if (!root || this.getWorkerOverview()?.runId !== runId || !Number.isSafeInteger(offset) || offset < 0) return
+		const page = await this.historyPage(root.taskId, runId, offset)
+		if (root !== this.getCurrentTask() || this.getWorkerOverview()?.runId !== runId) return
+		await this.postMessageToWebview({ type: "orchestrationHistory", payload: page })
+	}
 	public respondToWorker(message: WebviewMessage) {
 		return this.agentRuntime?.respond(message) ?? false
 	}
@@ -1675,12 +1679,14 @@ export class ClineProvider
 			)
 			await reviewer.restoreState(this.context)
 			this.orchestrationService = new OrchestrationService(
-				new GlobalStateOrchestrationPersistence(this.context.globalState),
+				this.orchestrationStore(),
 				executor,
 				async (event) => {
-					await this.postMessageToWebview({ type: "orchestrationEvent", payload: event })
 					const snapshot = await this.orchestrationService?.getSnapshot(event.runId)
-					if (snapshot) await this.postMessageToWebview({ type: "orchestrationSnapshot", payload: snapshot })
+					if (snapshot && !snapshot.run.toolCallId) {
+						await this.postMessageToWebview({ type: "orchestrationEvent", payload: event })
+						await this.postMessageToWebview({ type: "orchestrationSnapshot", payload: snapshot })
+					}
 					const root = this.getCurrentTask()
 					if (root && !root.abort && root.taskId === snapshot?.run.rootTaskId) {
 						executor.observe(snapshot)
@@ -1773,12 +1779,12 @@ export class ClineProvider
 		const message =
 			conflict && ready.some((n) => conflict.nodeIds.includes(n.nodeId))
 				? conflict.message
-				: `Orchestration: ${ready.map((n) => n.title).join(", ")} — ${files.length} file(s). Apply and stage changes?`
+				: t("common:workerSafety.apply", { tasks: ready.map((n) => n.title).join(", "), files: files.length })
 		const action = await vscode.window.showInformationMessage(
 			message,
-			"Approve",
-			...(files.length ? ["View patch"] : []),
-			"Cancel run",
+			{ title: t("common:workerSafety.approve"), id: "approve" },
+			...(files.length ? [{ title: t("common:workerSafety.preview"), id: "preview" }] : []),
+			{ title: t("common:workerSafety.cancel"), id: "cancel" },
 		)
 		const current = this.getCurrentTask()
 		if (
@@ -1788,16 +1794,16 @@ export class ClineProvider
 			snapshot.pendingApproval !== "integration"
 		)
 			return
-		if (action === "View patch") {
+		if (action?.id === "preview") {
 			const content = (await Promise.all(artifacts.map((a) => integration.preview(a)))).join("\n")
 			await vscode.window.showTextDocument(
 				await vscode.workspace.openTextDocument({ content, language: "diff" }),
 				{ preview: true },
 			)
 			if (snapshot.run.eventSequence === eventSequence) await this.requestPatchApproval(snapshot, integration)
-		} else if (action === "Approve")
+		} else if (action?.id === "approve")
 			await this.orchestrationService?.approveIntegration(runId, rootTaskId, eventSequence)
-		else if (action === "Cancel run") await this.orchestrationService?.cancel(runId, rootTaskId)
+		else if (action?.id === "cancel") await this.orchestrationService?.cancel(runId, rootTaskId)
 	}
 
 	public async postMessageToWebview(message: ExtensionMessage) {
@@ -2023,7 +2029,11 @@ export class ClineProvider
 				await this.updateTaskHistory({ ...taskHistoryItem, mode: newMode })
 			}
 
+			const slug =
+				(await this.contextProxy?.getValue?.("orchestrationSettings"))?.orchestratorModeSlug ?? "orchestrator"
 			;(task as any)._taskMode = newMode
+			task.orchestrationRoot =
+				!task.parentTaskId && !task.parentTask && !task.workerPermissions && newMode === slug
 			console.log("[ClineProvider] Applied mode to task:", { taskId: task.taskId, mode: task.taskMode })
 			await this.postMessageToWebview({ type: "state", state: { runtimeMode: newMode } })
 		} catch (error) {
@@ -2529,28 +2539,7 @@ export class ClineProvider
 			// get the task directory full path and history item
 			const { taskDirPath, historyItem } = await this.getTaskWithId(id)
 
-			// Collect all task IDs to delete (parent + all subtasks)
-			const allIdsToDelete: string[] = [id]
-
-			if (cascadeSubtasks) {
-				// Recursively collect all child IDs
-				const collectChildIds = async (taskId: string): Promise<void> => {
-					try {
-						const { historyItem: item } = await this.getTaskWithId(taskId)
-						if (item.childIds && item.childIds.length > 0) {
-							for (const childId of item.childIds) {
-								allIdsToDelete.push(childId)
-								await collectChildIds(childId)
-							}
-						}
-					} catch (error) {
-						// Child task may already be deleted or not found, continue
-						console.log(`[deleteTaskWithId] child task ${taskId} not found, skipping`)
-					}
-				}
-
-				await collectChildIds(id)
-			}
+			const allIdsToDelete = cascadeSubtasks ? this.taskHistoryStore.collectSubtasks(historyItem) : [id]
 
 			// Remove from stack if any of the tasks to delete are in the current task stack
 			for (const taskId of allIdsToDelete) {
@@ -2563,6 +2552,11 @@ export class ClineProvider
 
 			// Delete all tasks from state in one batch
 			await this.taskHistoryStore.deleteMany(allIdsToDelete)
+			if (cascadeSubtasks) {
+				const store = this.orchestrationStore()
+				if (store instanceof FileOrchestrationPersistence)
+					await store.removeFinished(id).catch((error) => this.log(String(error)))
+			}
 			this.recentTasksCache = undefined
 
 			// Delete associated shadow repositories or branches and task directories
@@ -3107,44 +3101,6 @@ export class ClineProvider
 		}
 
 		return history
-	}
-
-	/**
-	 * Schedule a debounced write-through of task history to globalState.
-	 * Only used for backward compatibility during the transition period.
-	 * Per-task files are authoritative; globalState is the downgrade fallback.
-	 */
-	private scheduleGlobalStateWriteThrough(): void {
-		if (this.globalStateWriteThroughTimer) {
-			clearTimeout(this.globalStateWriteThroughTimer)
-		}
-
-		this.globalStateWriteThroughTimer = setTimeout(async () => {
-			this.globalStateWriteThroughTimer = null
-			try {
-				const items = this.taskHistoryStore.getAll()
-				await this.updateGlobalState("taskHistory", items)
-			} catch (err) {
-				this.log(
-					`[scheduleGlobalStateWriteThrough] Failed: ${err instanceof Error ? err.message : String(err)}`,
-				)
-			}
-		}, ClineProvider.GLOBAL_STATE_WRITE_THROUGH_DEBOUNCE_MS)
-	}
-
-	/**
-	 * Flush any pending debounced globalState write-through immediately.
-	 */
-	private flushGlobalStateWriteThrough(): void {
-		if (this.globalStateWriteThroughTimer) {
-			clearTimeout(this.globalStateWriteThroughTimer)
-			this.globalStateWriteThroughTimer = null
-		}
-
-		const items = this.taskHistoryStore.getAll()
-		this.updateGlobalState("taskHistory", items).catch((err) => {
-			this.log(`[flushGlobalStateWriteThrough] Failed: ${err instanceof Error ? err.message : String(err)}`)
-		})
 	}
 
 	/**
