@@ -1,3 +1,4 @@
+import { t } from "../../i18n"
 import { coordinateIntegration, reviewBlocks, synthesizeSnapshot } from "./reviewIntegration"
 import { LogAggregator } from "./logAggregator"
 import type {
@@ -90,6 +91,17 @@ export class OrchestrationService implements OrchestratorService {
 		this.joins.delete(s.run.runId)
 	}
 
+	private trimHistory() {
+		const completed = [...this.snapshots.values()].filter(
+			(s) => terminalRun.has(s.run.status) && !this.joins.has(s.run.runId),
+		)
+		for (const s of completed.slice(0, -16)) {
+			const id = s.run.runId
+			this.snapshots.delete(id)
+			this.logAggregators.delete(id)
+			this.adapters.integration?.forget?.(id)
+		}
+	}
 	private snapshots = new Map<string, OrchestrationSnapshot>()
 	private logAggregators = new Map<string, LogAggregator>()
 	private handles = new Map<string, ExecutionHandle>()
@@ -121,6 +133,7 @@ export class OrchestrationService implements OrchestratorService {
 	}
 
 	async start(input: StartOrchestrationInput): Promise<OrchestrationRun> {
+		this.trimHistory()
 		const existing = await this.persistence.load(input.runId)
 		if (existing) {
 			this.snapshots.set(input.runId, existing)
@@ -175,8 +188,9 @@ export class OrchestrationService implements OrchestratorService {
 		this.snapshots.set(run.runId, snapshot)
 		this.getLogAggregator(run.runId)
 		await this.saveEvent(snapshot, "orchestrationStarted", { status: run.status }, `run:${run.runId}:started`)
-		await this.transitionRun(snapshot, "planned", "planReady")
 		if (input.settings.requirePlanApproval) snapshot.pendingApproval = "plan"
+		await this.transitionRun(snapshot, "planned", "planReady")
+
 		await this.persist(snapshot)
 		return run
 	}
@@ -202,10 +216,11 @@ export class OrchestrationService implements OrchestratorService {
 			assertRunTransition(s.run.status, "dispatching")
 			s.run.status = "dispatching"
 		}
-		// Reserve slots before starting independent task loops.
+		// Commands and MCP are not restricted to the declared write paths.
+		const unbounded = s.run.settingsSnapshot.allowWorkerCommands || s.run.settingsSnapshot.allowWorkerMcp
 		const capacity = Math.max(
 			0,
-			Math.min(s.run.settingsSnapshot.maxParallelWorkers, this.executor.maxParallel ?? 1) -
+			Math.min(s.run.settingsSnapshot.maxParallelWorkers, unbounded ? 1 : (this.executor.maxParallel ?? 1)) -
 				s.run.activeNodeIds.length,
 		)
 		const byId = new Map(s.nodes.map((node) => [node.nodeId, node]))
@@ -268,6 +283,7 @@ export class OrchestrationService implements OrchestratorService {
 				if (this.adapters.route)
 					n.route = await this.adapters.route.resolve({ run: s.run, node: n, attempt: n.attempt })
 			} catch (error) {
+				if (s.run.cancellationRequested) break
 				await this.failNode(s, n, {
 					code: "route_rejected",
 					message: error instanceof Error ? error.message : String(error),
@@ -275,6 +291,7 @@ export class OrchestrationService implements OrchestratorService {
 				})
 				continue
 			}
+			if (s.run.cancellationRequested || terminalRun.has(s.run.status)) break
 			s.run.activeNodeIds.push(n.nodeId)
 			await this.saveEvent(
 				s,
@@ -283,6 +300,7 @@ export class OrchestrationService implements OrchestratorService {
 				`node:${id}:${n.nodeId}:${n.attempt}:running`,
 			)
 			try {
+				if (s.run.cancellationRequested) break
 				// Pass only integrated, direct predecessors. Never copy a sibling's transcript.
 				n.inputContract.dependencySummaries = n.dependsOn.flatMap((nodeId) => {
 					const upstream = byId.get(nodeId)
@@ -388,6 +406,61 @@ export class OrchestrationService implements OrchestratorService {
 		return this.enqueueCompletion(e.runId, () => this.processChildEvent(e))
 	}
 
+	/** Resume the selected native call only. A recorded result must not start another worker. */
+	async resumeBatch(id: string, rootTaskId: string) {
+		await this.enqueueCompletion(id, async () => {
+			const s = await this.require(id, rootTaskId, true)
+			if (!s.run.toolCallId || terminalRun.has(s.run.status)) return
+			if (s.run.status === "paused") {
+				s.run.status = s.run.statusBeforePause ?? "running"
+				delete s.run.statusBeforePause
+			}
+			if (s.run.status === "planning" && s.run.settingsSnapshot.requirePlanApproval) {
+				s.pendingApproval = "plan"
+				await this.transitionRun(s, "planned", "planReady")
+			}
+			if (s.pendingApproval === "plan") return
+			for (const n of s.nodes) {
+				if (n.status === "running" && !this.getWorkerHandle(id, n.nodeId)) {
+					await this.failNode(s, n, {
+						code: "recovery_unavailable",
+						message: t("common:workerSafety.interrupted"),
+						recoverable: true,
+					})
+				} else if (n.status === "awaiting_review") {
+					if (n.outputContract && this.adapters.review && s.run.settingsSnapshot.reviewPolicy !== "off") {
+						try {
+							await this.reviewNode(s, n)
+						} catch (cause) {
+							await this.failNode(
+								s,
+								n,
+								{ code: "review_failed", message: String(cause), recoverable: true },
+								false,
+							)
+						}
+					} else if (n.outputContract) n.status = "ready_to_integrate"
+					else
+						await this.failNode(
+							s,
+							n,
+							{
+								code: "missing_review_input",
+								message: t("common:workerSafety.interrupted"),
+								recoverable: true,
+							},
+							false,
+						)
+				}
+			}
+			s.run.activeNodeIds = s.nodes.filter((n) => n.status === "running").map((n) => n.nodeId)
+			if (s.run.status === "synthesizing") s.run.status = "integrating"
+			this.blockFailedDependencies(s)
+			if (!s.pendingApproval) await this.finishIfReady(s)
+			await this.persist(s)
+			if (!terminalRun.has(s.run.status)) await this.dispatchReady(id)
+		})
+	}
 	private async processChildEvent(e: ChildEvent) {
 		const s = await this.require(e.runId),
 			n = s.nodes.find((x) => x.nodeId === e.nodeId)
@@ -421,6 +494,22 @@ export class OrchestrationService implements OrchestratorService {
 				error = { code: "missing_review_input", message: "Review requires a worker result", recoverable: true }
 			} else if (requiresReview) reportedStatus = "awaiting_review"
 			else if (requiresIntegration) reportedStatus = "ready_to_integrate"
+		}
+		const limits = s.run.settingsSnapshot
+		const used = e.usage
+		if (
+			used &&
+			completion &&
+			((limits.maxChildTokens !== undefined &&
+				(used.inputTokens ?? 0) +
+					(used.outputTokens ?? 0) +
+					(used.cachedInputTokens ?? 0) +
+					(used.reasoningTokens ?? 0) >
+					limits.maxChildTokens) ||
+				(limits.maxChildCost !== undefined && used.cost !== undefined && used.cost > limits.maxChildCost))
+		) {
+			reportedStatus = "failed"
+			error = { code: "child_budget_exceeded", message: t("common:workerSafety.budget"), recoverable: false }
 		}
 		this.clearWatchdog(workerKey(s.run.runId, n.nodeId))
 		assertNodeTransition(n.status, reportedStatus)
@@ -463,7 +552,18 @@ export class OrchestrationService implements OrchestratorService {
 		s.run.activeNodeIds = s.run.activeNodeIds.filter((x) => x !== n.nodeId)
 		const finished = this.getWorkerHandle(e.runId, e.nodeId)
 		this.handles.delete(workerKey(e.runId, e.nodeId))
-		if (finished?.dispose) await finished.dispose().catch(() => console.warn("Worker cleanup failed"))
+		// Do not release the checkout until its patch reference is durable.
+		if (finished?.dispose) {
+			let recorded = false
+			try {
+				if (n.artifactRefs.length) {
+					await this.persist(s)
+					recorded = true
+				}
+			} finally {
+				await finished.dispose(recorded).catch(() => console.warn("Worker cleanup failed"))
+			}
+		}
 		const usedTokens =
 			s.run.budget.used.inputTokens +
 			s.run.budget.used.cachedInputTokens +
@@ -610,11 +710,15 @@ export class OrchestrationService implements OrchestratorService {
 			const key = workerKey(id, nodeId)
 			const handle = this.handles.get(key)
 			if (!handle) throw new Error("Node execution is not available for cancellation")
-			await handle.cancel(reason ?? "Canceled")
+			try {
+				await handle.cancel(reason ?? "Canceled")
+			} catch (error) {
+				console.warn("Worker stop failed", error)
+			}
 			if (n.status !== "running") return
 			this.clearWatchdog(key)
 			this.handles.delete(key)
-			await handle.dispose?.()
+			await handle.dispose?.().catch((error) => console.warn("Worker cleanup failed", error))
 			if (terminalRun.has(s.run.status)) return
 			reconcileBudget(s.run.budget, n.inputContract.tokenBudget, 0, {})
 		} else if (n.status !== "planned" && n.status !== "needs_rework") {
@@ -765,6 +869,7 @@ export class OrchestrationService implements OrchestratorService {
 					message: error instanceof Error ? error.message : String(error),
 					recoverable: false,
 				}
+				await this.stopWorkers(s, "watchdog_failed")
 				await this.persist(s)
 			}
 		}
@@ -1000,7 +1105,9 @@ export class OrchestrationService implements OrchestratorService {
 		if (!s.nodes.every((n) => n.status === "integrated")) return
 		assertRunTransition(s.run.status, "synthesizing")
 		s.run.status = "synthesizing"
-		s.synthesis = await synthesizeSnapshot(s, this.adapters.synthesis)
+		const synthesis = await synthesizeSnapshot(s, this.adapters.synthesis)
+		if (s.run.cancellationRequested) return
+		s.synthesis = synthesis
 		if (s.synthesis.status !== "completed") {
 			s.run.status = "failed"
 			s.run.error = { code: "synthesis_failed", message: s.synthesis.summary, recoverable: true }
@@ -1036,17 +1143,38 @@ export class OrchestrationService implements OrchestratorService {
 			payload,
 		}
 		s.events.push(event)
-		await this.persistence.save(s, event)
+		if (s.events.length > 1000) s.events.splice(0, s.events.length - 1000)
+		await this.writeSnapshot(s, event)
 		try {
 			await this.publish?.(event)
 		} finally {
 			this.settleBatch(s)
 		}
 	}
+	private async writeSnapshot(s: OrchestrationSnapshot, event?: OrchestrationEvent) {
+		// Reuse the same event key on retry. Never repeat an executor or Git operation.
+		const copy = structuredClone(s)
+		try {
+			await this.persistence.save(copy, event)
+			return
+		} catch {
+			this.adapters.logger?.("error", { event: "snapshot_retry", runId: s.run.runId })
+		}
+		try {
+			await this.persistence.save(copy, event)
+		} catch (error) {
+			if (!s.run.toolCallId) throw error
+			s.run.status = "failed"
+			s.run.error = { code: "persistence_failed", message: t("common:workerSafety.storage"), recoverable: true }
+			await this.stopWorkers(s, s.run.error.message)
+			this.settleBatch(s)
+			throw error
+		}
+	}
 	private async persist(s: OrchestrationSnapshot) {
 		s.run.updatedAt = Date.now()
 		s.capturedAt = Date.now()
-		await this.persistence.save(s)
+		await this.writeSnapshot(s)
 		this.settleBatch(s)
 	}
 	private async require(id: string, expectedRootTaskId?: string, enforceOwnership = false) {
