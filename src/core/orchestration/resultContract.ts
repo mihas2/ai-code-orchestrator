@@ -146,7 +146,7 @@ export function parseWorkerReport(text: string): ResultContract {
 function realpathWithMissingLeaf(file: string): string {
 	let current = file
 	const suffix: string[] = []
-	while (!fs.existsSync(current)) {
+	while (!fs.lstatSync(current, { throwIfNoEntry: false })) {
 		const parent = path.dirname(current)
 		if (parent === current) throw new Error(`scope_violation: ${file}`)
 		suffix.unshift(path.basename(current))
@@ -175,6 +175,24 @@ export function matchesScope(file: string, scope: string): boolean {
 	if (scope === "." || normalized === "") return true
 	if (/[!*?\[\]{}()]/.test(normalized)) return path.matchesGlob(file, normalized)
 	return file === normalized || file.startsWith(`${normalized}/`)
+}
+
+export function assertWorkerWrite(task: Pick<import("../task/Task").Task, "cwd" | "workerPermissions">, file: string) {
+	const permissions = task.workerPermissions
+	if (!permissions) return
+	const scopes = permissions.fileScopes
+	if (permissions.readOnly) throw new Error("scope_violation: read only")
+	if (!scopes) return
+	const { relative, canonical } = normalizeRelative(file, task.cwd, "filesChanged")
+	const allowed = scopes.write?.length ? scopes.write : scopes.include.length ? scopes.include : ["."]
+	for (const name of new Set([relative, canonical])) {
+		if (
+			name.split("/").some((part) => part.toLowerCase() === ".git") ||
+			scopes.exclude.some((pattern) => matchesScope(name, pattern)) ||
+			!allowed.some((pattern) => matchesScope(name, pattern))
+		)
+			throw new Error("scope_violation: " + relative)
+	}
 }
 
 function enforceScopes(
