@@ -700,6 +700,20 @@ function WorkerRow({ runId, node, active }: { runId: string; node: Worker; activ
 										{node.status === "failed" ? t("chat:error") : t("chat:subtasks.resultContent")}
 									</strong>
 									<MarkdownBlock markdown={node.result} />
+									{node.report && (
+										<button
+											type="button"
+											className="text-vscode-textLink-foreground cursor-pointer"
+											onClick={() =>
+												vscode.postMessage({
+													type: "orchestrationReport",
+													orchestrationRunId: node.report?.runId,
+													orchestrationNodeId: node.report?.nodeId,
+												})
+											}>
+											JSON ↗
+										</button>
+									)}
 								</div>
 							)}
 						</>
@@ -714,12 +728,29 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 	const { t } = useAppTranslation()
 	const { runId, limit, status, integration } = overview
 	const nodes = overview.nodes.filter((n) => !n.previous)
-	const previous = overview.nodes.filter((n) => n.previous)
+	const [page, setPage] = useState<{ runId: string; offset: number; total: number; nodes: Worker[] }>()
+	const current = page?.runId === runId ? page : undefined
+	const previous = current?.nodes ?? overview.nodes.filter((n) => n.previous)
 	const active = !["completed", "failed", "canceled"].includes(status)
 	const running = nodes.filter((n) => n.status === "running" && n.context?.pause !== "paused").length
 	const waiting = nodes.filter((n) => n.status === "waiting").length
 	const done = nodes.filter((n) => n.status === "integrated").length
 	const [collapsed, setCollapsed] = useState(false)
+	const [historyOpen, setHistoryOpen] = useState(false)
+	const loadHistory = React.useCallback(
+		(offset: number) =>
+			vscode.postMessage({ type: "orchestrationHistory", orchestrationRunId: runId, value: offset }),
+		[runId],
+	)
+	useEffect(() => {
+		if (!historyOpen) return
+		const listener = (e: MessageEvent) => {
+			if (e.data?.type === "orchestrationHistory" && e.data.payload?.runId === runId) setPage(e.data.payload)
+		}
+		window.addEventListener("message", listener)
+		loadHistory(0)
+		return () => window.removeEventListener("message", listener)
+	}, [historyOpen, runId, loadHistory])
 	const requests = nodes.map((node) => node.request?.ts).join(",")
 	useEffect(() => {
 		if (waiting || integration?.sequence !== undefined) setCollapsed(false)
@@ -809,13 +840,35 @@ export default function WorkerPanel({ overview }: { overview: WorkerOverview }) 
 					/>
 				))}
 				{previous.length > 0 && (
-					<details className="border-t border-vscode-panel-border py-1">
+					<details
+						onToggle={(event) => setHistoryOpen(event.currentTarget.open)}
+						className="border-t border-vscode-panel-border py-1">
 						<summary className="cursor-pointer text-xs text-vscode-descriptionForeground">
-							{t("chat:workers.history")} · {previous.length}
+							{t("chat:workers.history")} · {current?.total ?? previous.length}
 						</summary>
-						{previous.map((node) => (
-							<WorkerRow key={node.id} node={node} runId={runId} active={false} />
-						))}
+						{historyOpen && current && current.total > 12 && (
+							<div className="flex items-center justify-between">
+								<button
+									type="button"
+									disabled={!current.offset}
+									onClick={() => loadHistory(current.offset - 12)}>
+									←
+								</button>
+								<span>
+									{current.offset + 1}–{current.offset + previous.length} / {current.total}
+								</span>
+								<button
+									type="button"
+									disabled={current.offset + 12 >= current.total}
+									onClick={() => loadHistory(current.offset + 12)}>
+									→
+								</button>
+							</div>
+						)}
+						{historyOpen &&
+							previous.map((node) => (
+								<WorkerRow key={node.id} node={node} runId={runId} active={false} />
+							))}
 					</details>
 				)}
 				{overview.needsPlanApproval && (
