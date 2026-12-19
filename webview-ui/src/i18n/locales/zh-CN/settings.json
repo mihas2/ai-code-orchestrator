@@ -999,6 +999,7 @@
 		"inheritPrimary": "继承主模型",
 		"save": "保存角色设置",
 		"fields": {
+			"useWorkerWorktrees": "使用 Git worktree 隔离工作代理",
 			"maxParallelWorkers": "最大并行工作器数",
 			"maxDepth": "最大深度",
 			"maxReworkAttempts": "最大返工次数",
