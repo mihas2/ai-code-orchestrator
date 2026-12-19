@@ -1,3 +1,7 @@
+import * as fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { FileOrchestrationPersistence } from "../filePersistence"
 import { describe, expect, it } from "vitest"
 import { GlobalStateOrchestrationPersistence } from "../persistence"
 
@@ -77,4 +81,86 @@ describe("GlobalStateOrchestrationPersistence", () => {
 		expect(stored.events[0].sequence).toBe(100)
 		expect(stored.events.at(-1).sequence).toBe(1099)
 	})
+})
+
+describe("store migration", () => {
+	const key = GlobalStateOrchestrationPersistence.KEY
+	it("preserves unsupported versions and unknown records", async () => {
+		const raw = { schemaVersion: 2, snapshots: { unknown: { extra: true } } }
+		const state = stateWith(raw)
+		const store = new GlobalStateOrchestrationPersistence(state)
+		await expect(store.save(snapshot())).rejects.toThrow()
+		expect(state.data[key]).toEqual(raw)
+		state.data[key] = { ...raw, schemaVersion: 1 }
+		await store.save(snapshot())
+		expect(state.data[key]).toMatchObject({ snapshots: raw.snapshots })
+		await expect(store.save(snapshot("unknown"))).rejects.toThrow()
+	})
+	it.each([true, false])("migrates valid runs without losing malformed data, mixed=%s", async (mixed) => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aico-runs-"))
+		try {
+			const old = snapshot("old")
+			old.run.rootTaskId = "root"
+			const raw = { schemaVersion: 1, snapshots: { old, ...(mixed ? { bad: { extra: true } } : {}) } }
+			const state = stateWith(raw)
+			const store = new FileOrchestrationPersistence(dir, state)
+			expect(await store.load("old")).toEqual(old)
+			expect(state.data[key]).toEqual(mixed ? raw : undefined)
+			const next = snapshot("next")
+			next.run.rootTaskId = "root-two"
+			await store.save(next)
+			const reopened = new FileOrchestrationPersistence(dir, state)
+			expect(await reopened.latestForRoot("root-two")).toEqual(next)
+			expect(await reopened.load("old")).toEqual(old)
+			expect((await reopened.scanRecoverable()).length).toBe(2)
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true })
+		}
+	})
+})
+
+it("removes finished runs but preserves unapplied patches and unrelated roots", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aico-delete-"))
+	try {
+		const store = new FileOrchestrationPersistence(dir, stateWith(undefined))
+		for (const id of ["ok", "orphan", "other"]) {
+			const s = snapshot(id)
+			Object.assign(s.run, {
+				rootTaskId: id === "other" ? "other" : "root",
+				status: "completed",
+				createdAt: 1,
+				toolCallId: id,
+			})
+			if (id === "orphan") s.nodes = [{ status: "failed", artifactRefs: ["change.patch"] }]
+			await store.save(s)
+		}
+		await store.removeFinished("root")
+		expect(await store.load("ok")).toBeUndefined()
+		expect(await store.load("orphan")).toBeDefined()
+		expect(await store.load("other")).toBeDefined()
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true })
+	}
+})
+
+it("ships the same worker safety placeholders in every locale", async () => {
+	const base = path.resolve(__dirname, "../../../i18n/locales")
+	const languages = (await fs.readdir(base, { withFileTypes: true })).filter((entry) => entry.isDirectory())
+	const read = async (lang: string) =>
+		JSON.parse(await fs.readFile(path.join(base, lang, "common.json"), "utf8")).workerSafety
+	const english = await read("en")
+	for (const { name } of languages) {
+		const data = await read(name)
+		for (const key of Object.keys(english)) {
+			expect(data[key].length).toBeGreaterThan(0)
+			expect(data[key].match(/{{\w+}}/g)?.sort()).toEqual(english[key].match(/{{\w+}}/g)?.sort())
+		}
+		const ui = JSON.parse(
+			await fs.readFile(
+				path.resolve(base, "../../../webview-ui/src/i18n/locales", name, "settings.json"),
+				"utf8",
+			),
+		)
+		expect(ui.roles.fields.useWorkerWorktrees.length).toBeGreaterThan(0)
+	}
 })
