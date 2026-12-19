@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import path from "path"
 import delay from "delay"
 import fs from "fs/promises"
@@ -47,6 +48,7 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 			return
 		}
 
+		assertWorkerWrite(task, relPath)
 		const accessAllowed = task.aicoIgnoreController?.validateAccess(relPath)
 
 		if (!accessAllowed) {
@@ -127,6 +129,7 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 				} satisfies ClineSayTool)
 
 				const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+				if (didApprove) assertWorkerWrite(task, relPath)
 
 				if (!didApprove) {
 					return
@@ -159,6 +162,7 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 				} satisfies ClineSayTool)
 
 				const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+				if (didApprove) assertWorkerWrite(task, relPath)
 
 				if (!didApprove) {
 					await task.diffViewProvider.revertChanges()
@@ -192,6 +196,7 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 	}
 
 	override async handlePartial(task: Task, block: ToolUse<"write_to_file">): Promise<void> {
+		if (task.workerPermissions) return
 		const relPath: string | undefined = block.params.path
 		let newContent: string | undefined = block.params.content
 
@@ -224,7 +229,7 @@ export class WriteToFileTool extends BaseTool<"write_to_file"> {
 		}
 
 		const isWriteProtected = task.aicoProtectedController?.isWriteProtected(relPath!) || false
-		const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath, task.workerPermissions?.worktreeRoot)
+		const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath)
 
 		const sharedMessageProps: ClineSayTool = {
 			tool: fileExists ? "editedExistingFile" : "newFileCreated",
