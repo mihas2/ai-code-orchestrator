@@ -231,7 +231,7 @@ export interface ExecutionHandle {
 	readonly idleMs?: number
 	taskId: string
 	cancel(reason?: string): Promise<void>
-	dispose?(): Promise<void>
+	dispose?(recorded?: boolean): Promise<void>
 	workspacePath?: string
 }
 export interface RouteCapabilityValidator {
@@ -332,6 +332,7 @@ export interface ReviewAdapter {
 	}): Promise<ReviewResult>
 }
 export interface IntegrationAdapter {
+	forget?(runId: string): void
 	check(input: {
 		run: Readonly<OrchestrationRun>
 		node: Readonly<OrchestrationNode>
