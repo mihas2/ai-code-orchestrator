@@ -999,6 +999,7 @@
 		"inheritPrimary": "Primair model overnemen",
 		"save": "Rolinstellingen opslaan",
 		"fields": {
+			"useWorkerWorktrees": "Agenten isoleren met Git-worktrees",
 			"maxParallelWorkers": "Maximaal aantal parallelle workers",
 			"maxDepth": "Maximale diepte",
 			"maxReworkAttempts": "Maximaal aantal herbewerkingspogingen",
