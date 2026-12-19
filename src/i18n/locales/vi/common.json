@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Đã giữ lại thay đổi tại {{path}}",
+		"shared": "Không có worktree. Các tác nhân dùng chung thư mục dự án.",
+		"interrupted": "Tác nhân bị gián đoạn. Hãy kiểm tra thay đổi trước khi thử lại.",
+		"budget": "Đã hết ngân sách của tác nhân.",
+		"storage": "Không lưu được. Kiểm tra dung lượng đĩa và quyền ghi.",
+		"apply": "{{tasks}} — {{files}} tệp. Áp dụng và đưa thay đổi vào vùng chờ Git?",
+		"approve": "Áp dụng",
+		"preview": "Xem bản vá",
+		"cancel": "Hủy lượt chạy"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Toàn bộ đội ngũ phát triển AI trong trình soạn thảo của bạn."
