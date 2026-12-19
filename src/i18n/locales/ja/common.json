@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "変更を {{path}} に保持しました",
+		"shared": "Worktree が使えないため、エージェントはプロジェクトフォルダーを共有します。",
+		"interrupted": "エージェントが中断しました。再試行前に変更を確認してください。",
+		"budget": "エージェントの予算を使い切りました。",
+		"storage": "保存できません。ディスクの空き容量と書き込み権限を確認してください。",
+		"apply": "{{tasks}}（{{files}} ファイル）の変更を適用してステージしますか？",
+		"approve": "適用",
+		"preview": "パッチを表示",
+		"cancel": "実行をキャンセル"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "エディター内のAIデベロッパーチーム全体。"
