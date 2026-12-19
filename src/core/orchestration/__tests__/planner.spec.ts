@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import {
+	batchReport,
 	extractPlannerJson,
 	isReviewOnlyGoal,
 	parseAndValidatePlan,
@@ -180,4 +181,28 @@ describe("planner adapter", () => {
 		).toThrow("unsupported_mode"))
 	it("redacts secrets and bounds context", () =>
 		expect(redactPlannerContext("api_key=secret ".repeat(1000))).not.toContain("secret"))
+})
+
+it("keeps oversized reports structured and prioritizes blockers", () => {
+	const text = batchReport({
+		run: {},
+		nodes: [
+			{
+				nodeId: "n",
+				outputContract: {
+					summary: "s".repeat(2200),
+					risks: ["x".repeat(2400)],
+					nextActions: ["verify"],
+					findings: [{ severity: "blocker", id: "a", message: "broken" }],
+				},
+			},
+		],
+	} as any)
+	const [{ report }] = JSON.parse(text.split("\n").at(-1)!)
+	expect(report).toMatchObject({
+		truncated: true,
+		findings: [{ severity: "blocker", message: "broken" }],
+		nextActions: ["verify"],
+	})
+	expect(JSON.stringify(report).length).toBeLessThanOrEqual(4000)
 })
