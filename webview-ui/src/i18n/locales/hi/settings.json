@@ -999,6 +999,7 @@
 		"inheritPrimary": "प्राथमिक मॉडल इनहेरिट करें",
 		"save": "भूमिका सेटिंग सहेजें",
 		"fields": {
+			"useWorkerWorktrees": "Git worktree से एजेंट अलग रखें",
 			"maxParallelWorkers": "अधिकतम समानांतर वर्कर",
 			"maxDepth": "अधिकतम गहराई",
 			"maxReworkAttempts": "पुनःकार्य के अधिकतम प्रयास",

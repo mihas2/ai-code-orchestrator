@@ -57,6 +57,7 @@ export type OpenRouterModel = z.infer<typeof openRouterModelSchema>
  */
 
 export const openRouterModelEndpointSchema = modelRouterBaseModelSchema.extend({
+	name: z.string().optional().default(""),
 	provider_name: z.string(),
 	tag: z.string().optional(),
 })
@@ -68,7 +69,12 @@ export type OpenRouterModelEndpoint = z.infer<typeof openRouterModelEndpointSche
  */
 
 const openRouterModelsResponseSchema = z.object({
-	data: z.array(openRouterModelSchema),
+	data: z.array(z.unknown()).transform((rows) =>
+		rows.flatMap((row) => {
+			const parsed = openRouterModelSchema.safeParse(row)
+			return parsed.success ? [parsed.data] : []
+		}),
+	),
 })
 
 type OpenRouterModelsResponse = z.infer<typeof openRouterModelsResponseSchema>
@@ -84,7 +90,12 @@ const openRouterModelEndpointsResponseSchema = z.object({
 		description: z.string().optional(),
 		architecture: openRouterArchitectureSchema.optional(),
 		supported_parameters: z.array(z.string()).optional(),
-		endpoints: z.array(openRouterModelEndpointSchema),
+		endpoints: z.array(z.unknown()).transform((rows) =>
+			rows.flatMap((row) => {
+				const parsed = openRouterModelEndpointSchema.safeParse(row)
+				return parsed.success ? [parsed.data] : []
+			}),
+		),
 	}),
 })
 
@@ -101,11 +112,8 @@ export async function getOpenRouterModels(options?: ApiHandlerOptions): Promise<
 	try {
 		const response = await axios.get<OpenRouterModelsResponse>(`${baseURL}/models`)
 		const result = openRouterModelsResponseSchema.safeParse(response.data)
-		const data = result.success ? result.data.data : response.data.data
-
-		if (!result.success) {
-			console.error("OpenRouter models response is invalid", result.error.format())
-		}
+		if (!result.success) return models
+		const data = result.data.data
 
 		for (const model of data) {
 			const { id, architecture, top_provider, supported_parameters = [] } = model
@@ -149,11 +157,8 @@ export async function getOpenRouterModelEndpoints(
 	try {
 		const response = await axios.get<OpenRouterModelEndpointsResponse>(`${baseURL}/models/${modelId}/endpoints`)
 		const result = openRouterModelEndpointsResponseSchema.safeParse(response.data)
-		const data = result.success ? result.data.data : response.data.data
-
-		if (!result.success) {
-			console.error("OpenRouter model endpoints response is invalid", result.error.format())
-		}
+		if (!result.success) return models
+		const data = result.data.data
 
 		const { id, architecture, endpoints } = data
 

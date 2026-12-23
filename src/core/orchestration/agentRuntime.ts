@@ -7,6 +7,7 @@ import {
 	type WorkerOverview,
 	type WebviewMessage,
 } from "@ai-code-orchestrator/types"
+import { t } from "../../i18n"
 import { Task } from "../task/Task"
 import type { ClineProvider } from "../webview/ClineProvider"
 import { GitWorkerWorkspaceRegistry } from "./workerIsolation"
@@ -34,6 +35,7 @@ type Slot = {
 type Activity = WorkerOverview["nodes"][number]["activity"]
 const visibleKinds = new Set([
 	"text",
+	"api_req_retry_delayed",
 	"error",
 	"condense_context_error",
 	"condense_context",
@@ -167,6 +169,7 @@ export function describeWorkers(
 
 			return {
 				id: node.nodeId,
+				report: node.outputContract ? { runId: run.runId, nodeId: node.nodeId } : undefined,
 				title: node.title,
 				objective: node.objective,
 				mode: node.mode,
@@ -195,9 +198,14 @@ export function describeWorkers(
 				activity: task ? recentActivity(task, ask?.ts) : (recent.get(node.nodeId) ?? []),
 				result:
 					node.error?.message ??
-					[node.outputContract?.summary, ...(node.outputContract?.openQuestions ?? [])]
+					[
+						node.outputContract?.summary,
+						...(node.outputContract?.findings ?? []).map((item) => JSON.stringify(item)),
+						...(node.outputContract?.openQuestions ?? []),
+					]
 						.filter(Boolean)
-						.join("\n\n"),
+						.join("\n\n")
+						.slice(0, 4000),
 				request: ask && {
 					ts: ask.ts,
 					ask: ask.ask,
@@ -208,6 +216,16 @@ export function describeWorkers(
 			}
 		}),
 	}
+}
+
+export function historyRows(batch: OrchestrationSnapshot) {
+	return describeWorkers(batch).nodes.map((node) => ({
+		...node,
+		activity: [],
+		result: node.result?.slice(0, 1200),
+		previous: true,
+		id: batch.run.runId + ":" + node.id,
+	}))
 }
 
 /** Independent task loops, with one chat surface for progress and interactive requests. */
@@ -246,8 +264,15 @@ export class AgentRuntime implements OrchestrationExecutor {
 			if (snapshot.run.toolCallId && past?.run.toolCallId && past.run.rootTaskId === snapshot.run.rootTaskId) {
 				const old = describeWorkers(past, new Map(), new Set(), this.recent, this.contexts)
 				this.previous.unshift(
-					...old.nodes.map((node) => ({ ...node, previous: true, id: old.runId + ":" + node.id })),
+					...old.nodes.map((node) => ({
+						...node,
+						activity: [],
+						result: node.result?.slice(0, 1200),
+						previous: true,
+						id: old.runId + ":" + node.id,
+					})),
 				)
+				this.previous.length = Math.min(12, this.previous.length)
 			} else this.previous = []
 			this.recent.clear()
 			this.contexts.clear()
@@ -355,7 +380,18 @@ export class AgentRuntime implements OrchestrationExecutor {
 			settings.useWorkerWorktrees === true,
 		)
 		node.workspaceMode = workspace.isolated ? "isolated" : "shared"
-		const release = async () => {
+		const release = async (recorded = false) => {
+			if (!workspace.isolated) return
+			const retain = () => {
+				this.workspaces.retain?.(workspace.workerId)
+				this.host.log("[Orchestration] Retained worktree: " + workspace.path)
+				void vscode.window.showWarningMessage(t("common:workerSafety.retained", { path: workspace.path }))
+			}
+			const dirty = () =>
+				vscode.workspace?.textDocuments?.some(
+					(d) => d.isDirty && d.uri.fsPath.startsWith(workspace.path + path.sep),
+				)
+			if (dirty()) return retain()
 			// VS Code can reload a Git diff after its checkout disappears. Only close
 			// clean Git comparisons belonging to this temporary checkout.
 			if (workspace.isolated) {
@@ -376,7 +412,12 @@ export class AgentRuntime implements OrchestrationExecutor {
 					console.warn("Could not close worker Git comparisons", error)
 				}
 			}
-			await this.workspaces.release(workspace.workerId, true)
+			try {
+				if (dirty() || !(await this.workspaces.releaseIfSafe(workspace.workerId, recorded))) retain()
+			} catch (error) {
+				this.host.log(String(error))
+				retain()
+			}
 		}
 		// A fresh conversation keeps the node, its workspace, budget and watchdog.
 		let closed = false
@@ -432,9 +473,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 				throw new Error("Worker root is no longer active")
 			if (!workspace.isolated && workspace.reason && !this.warned) {
 				this.warned = true
-				void vscode.window.showWarningMessage(
-					workspace.reason + ". Workers will edit the open folder directly without patch isolation.",
-				)
+				void vscode.window.showWarningMessage(t("common:workerSafety.shared"))
 			}
 			const view = this.workerView(node, profile, workspace.path, () => task)
 			task = new Task({
@@ -454,6 +493,13 @@ export class AgentRuntime implements OrchestrationExecutor {
 				workerPermissions: {
 					allowWorkerCommands: settings.allowWorkerCommands,
 					allowWorkerMcp: settings.allowWorkerMcp,
+					fileScopes: node.inputContract.fileScopes,
+					readOnly: node.mode === "reviewer",
+					maxTokens:
+						settings.maxChildTokens === undefined
+							? undefined
+							: settings.maxChildTokens - prior.inputTokens - prior.outputTokens,
+					maxCost: settings.maxChildCost === undefined ? undefined : settings.maxChildCost - prior.cost,
 					worktreeRoot: workspace.isolated ? workspace.path : undefined,
 				},
 				task: [
@@ -539,7 +585,7 @@ export class AgentRuntime implements OrchestrationExecutor {
 				task.off(Events.TaskCompleted, complete)
 				task.off(Events.TaskAborted, aborted)
 				task.off(Events.TaskAskResponded, answered)
-				task.off(Events.Message, progress)
+				task.off(Events.Message, messageProgress)
 				task.off(Events.TaskTokenUsageUpdated, progress)
 				if (this.snapshot?.run.runId === run.runId) {
 					this.recent.set(node.nodeId, recentActivity(task))
@@ -552,7 +598,10 @@ export class AgentRuntime implements OrchestrationExecutor {
 			task.on(Events.TaskCompleted, complete)
 			task.on(Events.TaskAborted, aborted)
 			task.on(Events.TaskAskResponded, answered)
-			task.on(Events.Message, progress)
+			const messageProgress = () => {
+				if (task.clineMessages?.at(-1)?.say !== "api_req_retry_delayed") progress()
+			}
+			task.on(Events.Message, messageProgress)
 			task.on(Events.TaskTokenUsageUpdated, progress)
 			const pending = this.pending
 			// Subscribe before the first instruction. A fast worker may finish during dispatch.
@@ -561,7 +610,14 @@ export class AgentRuntime implements OrchestrationExecutor {
 					if (!settled && !stopped) fail("worker_incomplete", "Worker exited without a result")
 				},
 				(error) => {
-					if (!settled && !stopped) fail("worker_failed", error)
+					if (!settled && !stopped) {
+						const usage = task.getTokenUsage()
+						fail("worker_failed", error, {
+							inputTokens: prior.inputTokens + (usage?.totalTokensIn ?? 0),
+							outputTokens: prior.outputTokens + (usage?.totalTokensOut ?? 0),
+							cost: prior.cost + (usage?.totalCost ?? 0),
+						})
+					}
 				},
 			)
 
@@ -617,13 +673,13 @@ export class AgentRuntime implements OrchestrationExecutor {
 				await current.cancel()
 				await restarting
 			},
-			dispose: async () => {
+			dispose: async (recorded = false) => {
 				closed = true
 				try {
 					await restarting
 					await current.dispose?.()
 				} finally {
-					await release()
+					await release(recorded)
 				}
 			},
 		}

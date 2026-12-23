@@ -999,6 +999,7 @@
 		"inheritPrimary": "Heredar modelo principal",
 		"save": "Guardar configuración del rol",
 		"fields": {
+			"useWorkerWorktrees": "Aislar agentes con worktrees de Git",
 			"maxParallelWorkers": "Máximo de trabajadores paralelos",
 			"maxDepth": "Profundidad máxima",
 			"maxReworkAttempts": "Máximo de intentos de revisión",

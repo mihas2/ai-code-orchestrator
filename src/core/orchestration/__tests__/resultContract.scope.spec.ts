@@ -3,7 +3,7 @@ import os from "os"
 import path from "path"
 import { afterEach, describe, expect, it } from "vitest"
 
-import { extractResultContract } from "../resultContract"
+import { assertWorkerWrite, extractResultContract } from "../resultContract"
 
 const tempDirectories: string[] = []
 
@@ -96,4 +96,26 @@ describe("ResultContract scope enforcement", () => {
 		expect(extract(cwd, { ...valid, filesRead: ["src/file.ts"] }, ["."]).result.filesRead).toEqual(["src/file.ts"])
 		expect(() => extract(cwd, { ...valid, filesRead: ["../outside.ts"] }, ["."])).toThrow("scope_violation")
 	})
+})
+
+it("checks actual write paths before a worker edits a shared directory", () => {
+	const cwd = mkdtempSync(path.join(os.tmpdir(), "worker-guard-"))
+	tempDirectories.push(cwd)
+	mkdirSync(path.join(cwd, "src"))
+	mkdirSync(path.join(cwd, "private"))
+	symlinkSync(path.join(cwd, "private"), path.join(cwd, "src", "alias"), "junction")
+	const task = {
+		cwd,
+		workerPermissions: {
+			allowWorkerMcp: false,
+			allowWorkerCommands: false,
+			fileScopes: { include: ["."], write: ["src"], exclude: ["src/generated"] },
+		},
+	}
+	expect(() => assertWorkerWrite(task, "src/new.ts")).not.toThrow()
+	for (const file of ["../out", "src/alias/private.ts", "src/generated/a", "src/.git/config", "other.ts"])
+		expect(() => assertWorkerWrite(task, file)).toThrow()
+	expect(() =>
+		assertWorkerWrite({ ...task, workerPermissions: { ...task.workerPermissions, readOnly: true } }, "src/new.ts"),
+	).toThrow()
 })

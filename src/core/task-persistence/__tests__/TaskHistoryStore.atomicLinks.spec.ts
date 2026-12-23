@@ -24,6 +24,14 @@ describe("TaskHistoryStore - Atomic Parent-Child Links", () => {
 		})
 	})
 
+	it("follows reverse worker links, ignores cycles and preserves another parent’s children", async () => {
+		const item = (id: string, parentTaskId?: string, childIds?: string[]) =>
+			({ id, parentTaskId, childIds, task: id, ts: 1 }) as HistoryItem
+		const root = item("root", undefined, ["foreign"])
+		for (const row of [root, item("a", "root"), item("b", "a", ["root"]), item("foreign", "other")])
+			await store.upsert(row)
+		expect(store.collectSubtasks(root)).toEqual(["root", "a", "b"])
+	})
 	describe("updateParentChildLinks", () => {
 		it("atomically updates both parent and child history items", async () => {
 			const parentItem: HistoryItem = {
@@ -183,12 +191,13 @@ describe("TaskHistoryStore - Atomic Parent-Child Links", () => {
 			await store.upsert(parentItem)
 			await store.upsert(childItem)
 
-			// Mock writeTaskFile to fail on child
+			const realWrite = store["writeTaskFile"].bind(store)
 			const writeTaskFileSpy = vi.spyOn(store as any, "writeTaskFile")
 			writeTaskFileSpy.mockImplementation(async (item: any) => {
 				if (item.id === "child-1") {
 					throw new Error("Child write failed")
 				}
+				await realWrite(item)
 			})
 
 			// Attempt atomic update
@@ -219,8 +228,15 @@ describe("TaskHistoryStore - Atomic Parent-Child Links", () => {
 			expect(child?.parentTaskId).toBeUndefined()
 
 			writeTaskFileSpy.mockRestore()
+			const second = new TaskHistoryStore(tempDir)
+			try {
+				await second.initialize()
+				expect(second.get(parentItem.id)?.status).toBe("active")
+				expect(second.get(childItem.id)?.parentTaskId).toBeUndefined()
+			} finally {
+				second.dispose()
+			}
 		})
-
 		it("throws error if parent task not found", async () => {
 			const childItem: HistoryItem = {
 				id: "child-1",

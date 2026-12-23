@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import fs from "fs/promises"
 import path from "path"
 
@@ -69,6 +70,7 @@ export class SearchReplaceTool extends BaseTool<"search_replace"> {
 				relPath = file_path
 			}
 
+			assertWorkerWrite(task, relPath)
 			const accessAllowed = task.aicoIgnoreController?.validateAccess(relPath)
 
 			if (!accessAllowed) {
@@ -194,6 +196,7 @@ export class SearchReplaceTool extends BaseTool<"search_replace"> {
 			}
 
 			const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+			if (didApprove) assertWorkerWrite(task, relPath)
 
 			if (!didApprove) {
 				// Revert changes if diff view was shown

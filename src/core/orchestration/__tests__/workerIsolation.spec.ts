@@ -162,3 +162,32 @@ describe("isolated patches", () => {
 		},
 	)
 })
+
+describe("verified worktree cleanup", () => {
+	it.each(["partial", "invalid", "unrecorded", "changed", "ignored", "missing patch", "success"])(
+		"protects the last copy on %s",
+		async (mode) => {
+			await init()
+			const worker = await allocate()
+			try {
+				await write(worker.path, "src/file.txt", "new")
+				if (mode !== "partial" && mode !== "invalid") {
+					const [artifact] = await registry.capture(worker.workerId, scopes)
+					if (mode === "changed") await write(worker.path, "src/file.txt", "later")
+					if (mode === "ignored") {
+						await write(worker.path, ".gitignore", "cache")
+						await write(worker.path, "cache", "mine")
+					}
+					if (mode === "missing patch") await fs.unlink(path.join(cwd, ".git", artifact.ref))
+				}
+				const removed = await registry.releaseIfSafe(worker.workerId, mode !== "unrecorded")
+				expect(removed).toBe(mode === "success")
+				if (!removed) expect(await read(worker.path)).toBe(mode === "changed" ? "later" : "new")
+				expect(await read(cwd)).toBe("initial\n")
+			} finally {
+				if ((await git("worktree", "list", "--porcelain")).includes(worker.path))
+					await git("worktree", "remove", "--force", worker.path)
+			}
+		},
+	)
+})

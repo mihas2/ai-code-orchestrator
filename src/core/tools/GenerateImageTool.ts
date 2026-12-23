@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import path from "path"
 import fs from "fs/promises"
 import * as vscode from "vscode"
@@ -55,6 +56,7 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 			return
 		}
 
+		assertWorkerWrite(task, relPath)
 		const accessAllowed = task.aicoIgnoreController?.validateAccess(relPath)
 		if (!accessAllowed) {
 			await task.say("aicoignore_error", relPath)
@@ -183,6 +185,7 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 			})
 
 			const didApprove = await askApproval("tool", approvalMessage, undefined, isWriteProtected)
+			if (didApprove) assertWorkerWrite(task, relPath)
 
 			if (!didApprove) {
 				return
@@ -230,6 +233,7 @@ export class GenerateImageTool extends BaseTool<"generate_image"> {
 
 			const imageBuffer = Buffer.from(base64Data, "base64")
 
+			assertWorkerWrite(task, finalPath)
 			const absolutePath = path.resolve(task.cwd, finalPath)
 			const directory = path.dirname(absolutePath)
 			await fs.mkdir(directory, { recursive: true })

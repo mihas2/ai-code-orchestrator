@@ -24,7 +24,9 @@ vi.mock("../../orchestration/workerIsolation", () => ({
 			}
 		}
 		capture = capture
-		async release() {}
+		async releaseIfSafe() {
+			return true
+		}
 	},
 }))
 
@@ -498,4 +500,36 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		expect(snapshot.nodes[0].status).toBe("failed")
 		expect(snapshot.nodes[0].error?.code).toBe("result_contract_unavailable")
 	})
+})
+
+it("updates native delegation on root mode changes only", async () => {
+	const provider = providerBoundary(true, "code") as any
+	provider.taskHistoryStore = { get: () => undefined }
+	provider.getGlobalState = () => []
+	const root = { taskId: "root", emit: vi.fn(), orchestrationRoot: false }
+	await provider.switchRuntimeMode(root, "orchestrator")
+	expect(root.orchestrationRoot).toBe(true)
+	await provider.switchRuntimeMode(root, "code")
+	expect(root.orchestrationRoot).toBe(false)
+	const child = { ...root, parentTaskId: "root", taskId: "child" }
+	await provider.switchRuntimeMode(child, "orchestrator")
+	expect(child.orchestrationRoot).toBe(false)
+})
+
+it("loads only the requested history page and never exposes live actions", async () => {
+	const provider = providerBoundary(true, "orchestrator") as any
+	const load = vi.fn(async (runId: string) => ({
+		run: { ...input, runId, settingsSnapshot: settings },
+		nodes: [{ ...input.nodes[0], status: "integrated", artifactRefs: [] }],
+	}))
+	provider.runStore = {
+		load,
+		headers: async () =>
+			Array.from({ length: 30 }, (_, i) => ({ runId: "batch" + i, toolCallId: "tool", count: 1 })),
+	}
+	const page = await provider.historyPage("root", "batch29", 12)
+	expect(page.total).toBe(29)
+	expect(page.nodes).toHaveLength(12)
+	expect(load).toHaveBeenCalledTimes(12)
+	expect(page.nodes[0]).toMatchObject({ previous: true, activity: [] })
 })

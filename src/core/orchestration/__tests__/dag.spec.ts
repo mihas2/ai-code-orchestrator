@@ -51,3 +51,7 @@ describe("validateDag write-scope overlap", () => {
 		expect(issues.some((issue) => issue.code === "duplicate_write_scope")).toBe(false)
 	})
 })
+
+it("does not conflict with its own subtree", () => {
+	expect(validateDag([node("only", ["src", "src/a.ts", "src"])])).toEqual([])
+})

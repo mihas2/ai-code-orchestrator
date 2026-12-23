@@ -410,6 +410,27 @@ describe("Child delegation - real API request count through the real Task loop (
 		},
 	)
 
+	it.each([false, true])(
+		"replays the original user input exactly once after empty responses, auto=%s",
+		async (auto) => {
+			const empty = auto ? 4 : 1
+			const { child, mockProvider, attemptApiRequestSpy } = createChildTaskWithControlledApi([
+				...Array.from({ length: empty }, () => []),
+				[
+					toolCallChunk("tool-1", "attempt_completion", { result: "Task done." }),
+					{ type: "usage", inputTokens: 10, outputTokens: 5 },
+				],
+			])
+			const state = await mockProvider.getState()
+			mockProvider.getState.mockResolvedValue({ ...state, autoApprovalEnabled: auto })
+			const backoff = vi.spyOn(child as any, "backoffAndAnnounce").mockResolvedValue(undefined)
+			await (child as any).initiateTaskLoop([{ type: "text", text: "unique-input-472" }])
+			expect(attemptApiRequestSpy).toHaveBeenCalledTimes(empty + 1)
+			expect(backoff).toHaveBeenCalledTimes(empty - 1)
+			expect(child.ask).toHaveBeenCalledWith("api_req_failed", expect.any(String))
+			expect(JSON.stringify(child.apiConversationHistory).match(/unique-input-472/g)).toHaveLength(1)
+		},
+	)
 	it("SUCCESS: a completed+approved attempt_completion delegation results in EXACTLY ONE API request - the old child does not make a second request", async () => {
 		// Single call sequence: model immediately calls attempt_completion.
 		const { child, mockProvider, attemptApiRequestSpy } = createChildTaskWithControlledApi([
@@ -690,6 +711,7 @@ describe("Orchestrator parent conversation", () => {
 			data.set(key, value)
 		}
 		const persistence = new GlobalStateOrchestrationPersistence(provider.context.globalState)
+		provider.runStore = persistence
 		const service = new OrchestrationService(persistence, {
 			maxParallel: 2,
 			writeScopes: () => [],
@@ -744,6 +766,7 @@ describe("Orchestrator parent conversation", () => {
 			requireIntegrationApproval: false,
 		})
 		const persistence = new GlobalStateOrchestrationPersistence(provider.context.globalState)
+		provider.runStore = persistence
 		const events: string[] = []
 		const createService = () =>
 			new OrchestrationService(

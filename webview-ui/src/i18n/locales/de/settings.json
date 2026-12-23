@@ -999,6 +999,7 @@
 		"inheritPrimary": "Primäres Modell übernehmen",
 		"save": "Rolleneinstellungen speichern",
 		"fields": {
+			"useWorkerWorktrees": "Agenten mit Git-Worktrees isolieren",
 			"maxParallelWorkers": "Max. parallele Worker",
 			"maxDepth": "Max. Tiefe",
 			"maxReworkAttempts": "Max. Überarbeitungsversuche",

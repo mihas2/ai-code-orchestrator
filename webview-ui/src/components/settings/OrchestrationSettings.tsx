@@ -2,7 +2,7 @@ import { DEFAULT_ORCHESTRATION_SETTINGS, type OrchestrationSettings } from "@ai-
 import { useAppTranslation } from "@src/i18n/TranslationContext"
 import { SectionHeader } from "./SectionHeader"
 import { Section } from "./Section"
-import { Checkbox, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@src/components/ui"
+import { Checkbox, Input } from "@src/components/ui"
 
 export function OrchestrationSettings({
 	value = DEFAULT_ORCHESTRATION_SETTINGS,
@@ -21,8 +21,6 @@ export function OrchestrationSettings({
 					{(
 						[
 							["maxParallelWorkers", "maxParallelWorkers"],
-							["maxDepth", "maxDepth"],
-							["maxReworkAttempts", "maxReworkAttempts"],
 							["timeoutMs", "timeoutMs"],
 							["maxRunTokens", "maxRunTokens"],
 							["maxRunCost", "maxRunCost"],
@@ -41,31 +39,6 @@ export function OrchestrationSettings({
 						</label>
 					))}
 				</div>
-				<div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-					{(
-						[
-							["contextPolicy", ["minimal", "balanced", "full"]],
-							["conflictPolicy", ["isolated", "patch", "serialized", "stop"]],
-							["reviewPolicy", ["off", "completion", "batch", "risk"]],
-						] as const
-					).map(([key, options]) => (
-						<label key={key} className="flex flex-col gap-1">
-							<span>{t(`settings:roles.fields.${key}`)}</span>
-							<Select value={value[key]} onValueChange={(next) => set(key, next)}>
-								<SelectTrigger className="w-full">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									{options.map((option) => (
-										<SelectItem key={option} value={option}>
-											{option}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</label>
-					))}
-				</div>
 				<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
 					{[
 						["useWorkerWorktrees", "useWorkerWorktrees"],
@@ -73,7 +46,6 @@ export function OrchestrationSettings({
 						["requireIntegrationApproval", "requireIntegrationApproval"],
 						["allowWorkerCommands", "allowWorkerCommands"],
 						["allowWorkerMcp", "allowWorkerMcp"],
-						["persistTranscripts", "persistTranscripts"],
 					].map(([key, label]) => (
 						<label key={key} className="flex items-center gap-2">
 							<Checkbox

@@ -1,3 +1,4 @@
+import * as lockfile from "proper-lockfile"
 import * as fs from "fs/promises"
 import * as path from "path"
 
@@ -139,6 +140,7 @@ export class TaskHistoryStore {
 			const tasksDir = await this.getTasksDir()
 			await fs.mkdir(tasksDir, { recursive: true })
 
+			await this.withLinkJournal(tasksDir, async () => undefined)
 			// 1. Load existing index into the cache
 			await this.loadIndex()
 
@@ -199,6 +201,25 @@ export class TaskHistoryStore {
 	 */
 	getAll(): HistoryItem[] {
 		return Array.from(this.cache.values()).sort((a, b) => b.ts - a.ts)
+	}
+
+	collectSubtasks(root: HistoryItem) {
+		const children = new Map<string, Set<string>>()
+		const link = (parent: string, child: string) => {
+			if (!child || /[\\/]/.test(child) || [".", ".."].includes(child)) return
+			if (!children.has(parent)) children.set(parent, new Set())
+			children.get(parent)!.add(child)
+		}
+		for (const item of [...this.cache.values(), root]) {
+			if (item.parentTaskId) link(item.parentTaskId, item.id)
+			for (const child of item.childIds ?? []) {
+				const owner = this.cache.get(child)?.parentTaskId
+				if (!owner || owner === item.id) link(item.id, child)
+			}
+		}
+		const ids = new Set([root.id])
+		for (const parent of ids) for (const child of children.get(parent) ?? []) ids.add(child)
+		return [...ids]
 	}
 
 	// ────────────────────────────── Mutations ──────────────────────────────
@@ -267,13 +288,29 @@ export class TaskHistoryStore {
 			const mergedParent = { ...parentItem, ...parentUpdate }
 			const mergedChild = { ...childItem, ...childUpdate }
 
-			// 3. Write both files (if either fails, both fail)
-			try {
-				await Promise.all([this.writeTaskFile(mergedParent), this.writeTaskFile(mergedChild)])
-			} catch (err) {
-				throw new Error(`Failed to write parent-child link updates: ${(err as Error)?.message ?? String(err)}`)
-			}
-
+			await this.withLinkJournal(await this.getTasksDir(), async (journal) => {
+				const changes = await Promise.all(
+					[mergedParent, mergedChild].map(async (after) => {
+						const file = await this.getTaskFilePath(after.id)
+						const before = await fs
+							.readFile(file, "utf8")
+							.then((data) => JSON.parse(data) as HistoryItem)
+							.catch((error) => {
+								if (error.code === "ENOENT") return null
+								throw error
+							})
+						return { before, after }
+					}),
+				)
+				await safeWriteJson(journal, changes)
+				try {
+					for (const change of changes) await this.writeTaskFile(change.after)
+					await fs.unlink(journal)
+				} catch (error) {
+					await this.rollbackLinks(journal)
+					throw new Error("Failed to write parent-child link updates: " + String(error))
+				}
+			})
 			await Promise.all([this.rememberTaskFileSignature(parentId), this.rememberTaskFileSignature(childId)])
 
 			// 4. Update in-memory cache only after successful writes
@@ -504,7 +541,7 @@ export class TaskHistoryStore {
 		}
 
 		for (const item of taskHistoryEntries) {
-			if (!item.id) {
+			if (!item?.id || /[\\/]/.test(item.id) || [".", ".."].includes(item.id)) {
 				continue
 			}
 
@@ -608,9 +645,46 @@ export class TaskHistoryStore {
 		}
 	}
 
-	/**
-	 * Write a single task's history_item.json to disk using safeWriteJson.
-	 */
+	// Recover an interrupted pair before loading the index or starting another update.
+	private async withLinkJournal(dir: string, work: (journal: string) => Promise<void>) {
+		const journal = path.join(dir, ".parent-child.json")
+		const release = await lockfile.lock(journal + ".transaction", {
+			realpath: false,
+			retries: { retries: 8, minTimeout: 25, maxTimeout: 500 },
+		})
+		try {
+			await this.rollbackLinks(journal)
+			await work(journal)
+		} finally {
+			await release()
+		}
+	}
+
+	private async rollbackLinks(journal: string) {
+		const raw = await fs.readFile(journal, "utf8").catch((error) => {
+			if (error.code === "ENOENT") return undefined
+			throw error
+		})
+		if (raw === undefined) return
+		const changes = JSON.parse(raw) as Array<{ before: HistoryItem | null; after: HistoryItem }>
+		for (const { before, after } of changes) {
+			if (
+				!after.id ||
+				/[\\/]/.test(after.id) ||
+				[".", ".."].includes(after.id) ||
+				(before && before.id !== after.id)
+			)
+				throw new Error("Invalid task link journal")
+			const file = await this.getTaskFilePath(after.id)
+			const current = await this.readTaskFile(after.id)
+			// Never overwrite an independent edit made after the interrupted transaction.
+			if (current && JSON.stringify(current) !== JSON.stringify(after)) continue
+			if (before) await safeWriteJson(file, before)
+			else if (current) await fs.unlink(file)
+		}
+		await fs.unlink(journal)
+	}
+
 	private async writeTaskFile(item: HistoryItem): Promise<void> {
 		const filePath = await this.getTaskFilePath(item.id)
 		await safeWriteJson(filePath, item)

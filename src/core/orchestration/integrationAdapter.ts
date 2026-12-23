@@ -42,6 +42,12 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 
 	constructor(private readonly cwd: string) {}
 
+	forget(runId: string) {
+		this.bases.delete(runId)
+		this.integratedPaths.delete(runId)
+		for (const key of this.completed.keys())
+			if (key.startsWith("integration:" + runId + ":")) this.completed.delete(key)
+	}
 	async captureBase(run: Readonly<OrchestrationRun>): Promise<string> {
 		const existing = this.bases.get(run.runId)
 		if (existing) return existing

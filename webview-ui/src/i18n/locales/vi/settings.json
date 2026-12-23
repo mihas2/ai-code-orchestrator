@@ -999,6 +999,7 @@
 		"inheritPrimary": "Kế thừa mô hình chính",
 		"save": "Lưu cài đặt vai trò",
 		"fields": {
+			"useWorkerWorktrees": "Tách các tác nhân bằng Git worktree",
 			"maxParallelWorkers": "Số worker song song tối đa",
 			"maxDepth": "Độ sâu tối đa",
 			"maxReworkAttempts": "Số lần làm lại tối đa",

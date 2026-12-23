@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import fs from "fs/promises"
 import path from "path"
 
@@ -102,7 +103,11 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 				return
 			}
 
-			// Process each file change
+			for (const change of changes) {
+				assertWorkerWrite(task, change.path)
+				if (change.type === "update" && change.movePath) assertWorkerWrite(task, change.movePath)
+			}
+
 			for (const change of changes) {
 				const relPath = change.path
 				const absolutePath = path.resolve(task.cwd, relPath)
@@ -203,6 +208,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		}
 
 		const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+		if (didApprove) assertWorkerWrite(task, relPath)
 
 		if (!didApprove) {
 			if (!isPreventFocusDisruptionEnabled) {
@@ -266,6 +272,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		} satisfies ClineSayTool)
 
 		const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+		if (didApprove) assertWorkerWrite(task, relPath)
 
 		if (!didApprove) {
 			pushToolResult("Delete operation was rejected by the user.")
@@ -360,6 +367,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 		}
 
 		const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+		if (didApprove) assertWorkerWrite(task, relPath)
 
 		if (!didApprove) {
 			if (!isPreventFocusDisruptionEnabled) {
@@ -375,6 +383,7 @@ export class ApplyPatchTool extends BaseTool<"apply_patch"> {
 			const moveAbsolutePath = path.resolve(task.cwd, change.movePath)
 
 			// Validate destination path access permissions
+			assertWorkerWrite(task, change.movePath)
 			const moveAccessAllowed = task.aicoIgnoreController?.validateAccess(change.movePath)
 			if (!moveAccessAllowed) {
 				await task.say("aicoignore_error", change.movePath)

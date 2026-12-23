@@ -23,6 +23,7 @@ export interface WorkerWorkspace {
 	path: string
 	baseHash: string
 	baseTree: string
+	captured?: { tree: string; patch: string; hash: string }
 	runId: string
 	nodeId: string
 	attempt: number
@@ -133,7 +134,7 @@ export class GitWorkerWorkspaceRegistry {
 		const names = await git(cwd, diff[0], "--name-only", "-z", ...diff.slice(1))
 		const changedFiles = names.toString().split("\0").filter(Boolean)
 		if (!changedFiles.length) return []
-		const allowed = scopes.write ?? scopes.include
+		const allowed = scopes.write?.length ? scopes.write : scopes.include.length ? scopes.include : ["."]
 		for (const file of changedFiles) {
 			if (
 				!allowed.some((scope) => matchesScope(file, scope)) ||
@@ -156,7 +157,16 @@ export class GitWorkerWorkspaceRegistry {
 		const directory = path.join(gitDir, "aico-artifacts")
 		await fs.mkdir(directory, { recursive: true, mode: 0o700 })
 		if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error("Invalid artifact directory")
-		await fs.writeFile(path.join(gitDir, ref), patch, { flag: "wx", mode: 0o600 })
+		const patchPath = path.join(gitDir, ref)
+		const file = await fs.open(patchPath, "wx", 0o600)
+		try {
+			await file.writeFile(patch)
+			await file.sync()
+		} finally {
+			await file.close()
+		}
+		const hash = createHash("sha256").update(patch).digest("hex")
+		worker.captured = { tree, patch: patchPath, hash }
 		return [
 			{
 				ref,
@@ -168,9 +178,34 @@ export class GitWorkerWorkspaceRegistry {
 				nodeId,
 				attempt,
 				preserved: true,
-				resultHash: createHash("sha256").update(patch).digest("hex"),
+				resultHash: hash,
 			},
 		]
+	}
+
+	/** A failed or interrupted capture must never discard the only copy of a change. */
+	async releaseIfSafe(workerId: string, recorded: boolean): Promise<boolean> {
+		const worker = this.workers.get(workerId)
+		if (!worker) return true
+		const { path: cwd, baseHash, baseTree, captured } = worker
+		try {
+			if ((await revision(cwd, "rev-parse", "HEAD")) !== baseHash) return false
+			if (captured) {
+				if (!recorded) return false
+				const bytes = await fs.readFile(captured.patch)
+				if (createHash("sha256").update(bytes).digest("hex") !== captured.hash) return false
+			}
+			if ((await git(cwd, "ls-files", "--others", "-z")).length) return false
+			if ((await revision(cwd, "write-tree")) !== (captured?.tree ?? baseTree)) return false
+			await git(cwd, "diff", "--quiet", "--ignore-submodules=none", "--")
+			await this.release(workerId, true)
+			return true
+		} catch {
+			return false
+		} finally {
+			// Retained checkouts remain registered with Git and can be found with git worktree list.
+			this.workers.delete(workerId)
+		}
 	}
 
 	async release(workerId: string, force = false) {
@@ -180,6 +215,9 @@ export class GitWorkerWorkspaceRegistry {
 		this.workers.delete(workerId)
 	}
 
+	retain(workerId: string) {
+		this.workers.delete(workerId)
+	}
 	get(workerId: string) {
 		return this.workers.get(workerId)
 	}

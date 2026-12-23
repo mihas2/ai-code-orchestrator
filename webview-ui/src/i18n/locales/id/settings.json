@@ -999,6 +999,7 @@
 		"inheritPrimary": "Warisi model utama",
 		"save": "Simpan pengaturan peran",
 		"fields": {
+			"useWorkerWorktrees": "Pisahkan agen dengan worktree Git",
 			"maxParallelWorkers": "Pekerja paralel maksimum",
 			"maxDepth": "Kedalaman maksimum",
 			"maxReworkAttempts": "Upaya pengerjaan ulang maksimum",

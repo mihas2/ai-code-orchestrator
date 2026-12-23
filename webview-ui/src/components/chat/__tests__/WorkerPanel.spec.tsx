@@ -174,11 +174,12 @@ describe("WorkerPanel", () => {
 		}
 	})
 
-	it("keeps earlier work visible without exposing stale requests or actions", () => {
+	it("keeps earlier work visible without exposing stale requests or actions", async () => {
 		const old = { ...overview.nodes[1], previous: true, title: "Earlier review", id: "old" }
 		render(<WorkerPanel overview={{ ...overview, nodes: [overview.nodes[0], old] }} />)
+		expect(screen.queryByText("Earlier review")).toBeNull()
 		fireEvent.click(screen.getByText(/chat:workers.history/))
-		fireEvent.click(screen.getByText("Earlier review"))
+		fireEvent.click(await screen.findByText("Earlier review"))
 		expect(screen.queryByText("ls internal")).toBeNull()
 		expect(screen.queryByRole("textbox")).toBeNull()
 		expect(screen.queryByText("chat:approve.title")).toBeNull()

@@ -579,15 +579,30 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 		case "orchestrationWorkerResponse":
 			if (!provider.respondToWorker(message)) provider.log("[Orchestration] Ignored stale worker response")
 			break
+		case "orchestrationHistory":
+			if (message.orchestrationRunId)
+				await provider.sendWorkerHistory(message.orchestrationRunId, message.value ?? 0)
+			break
+		case "orchestrationReport":
 		case "orchestrationOpenTask":
 		case "orchestrationViewDiff": {
 			const runId = message.orchestrationRunId
 			const nodeId = message.orchestrationNodeId
 			if (!runId || !nodeId) throw new Error("Orchestration run and node ids are required")
 			const snapshot = await (await provider.getOrchestrationService()).getSnapshot(runId)
+			const active = provider.getCurrentTask()
+			if (!active || snapshot.run.rootTaskId !== (active.rootTaskId ?? active.taskId))
+				throw new Error("Orchestration ownership mismatch")
 			const node = snapshot.nodes.find((item) => item.nodeId === nodeId)
 			if (!node) throw new Error("Unknown orchestration node")
-			if (message.type === "orchestrationOpenTask") {
+			if (message.type === "orchestrationReport") {
+				if (!node.outputContract) break
+				const doc = await vscode.workspace.openTextDocument({
+					language: "json",
+					content: JSON.stringify(node.outputContract, null, 2),
+				})
+				await vscode.window.showTextDocument(doc, { preview: true })
+			} else if (message.type === "orchestrationOpenTask") {
 				if (!node.taskId) throw new Error("Orchestration node has no child task")
 				await provider.showTaskWithId(node.taskId)
 			} else {
@@ -612,6 +627,8 @@ export const webviewMessageHandler = async (provider: ClineProvider, message: We
 			const rootTaskId = currentTask?.rootTaskId ?? currentTask?.taskId
 			if (!rootTaskId) throw new Error("Active task tree is required for orchestration actions")
 			const service = await provider.getOrchestrationService()
+			if ((await service.getSnapshot(runId)).run.rootTaskId !== rootTaskId)
+				throw new Error("Orchestration ownership mismatch")
 			switch (message.type) {
 				case "orchestrationSnapshot":
 					break

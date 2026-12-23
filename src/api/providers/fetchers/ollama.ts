@@ -30,7 +30,12 @@ const OllamaModelInfoResponseSchema = z.object({
 })
 
 const OllamaModelsResponseSchema = z.object({
-	models: z.array(OllamaModelSchema),
+	models: z.array(z.unknown()).transform((rows) =>
+		rows.flatMap((row) => {
+			const parsed = OllamaModelSchema.safeParse(row)
+			return parsed.success ? [parsed.data] : []
+		}),
+	),
 })
 
 type OllamaModelsResponse = z.infer<typeof OllamaModelsResponseSchema>
@@ -95,7 +100,9 @@ export async function getOllamaModels(
 							{ headers },
 						)
 						.then((ollamaModelInfo) => {
-							const modelInfo = parseOllamaModel(ollamaModelInfo.data)
+							const item = OllamaModelInfoResponseSchema.safeParse(ollamaModelInfo.data)
+							if (!item.success) return
+							const modelInfo = parseOllamaModel(item.data)
 							// Only include models that support native tools
 							if (modelInfo) {
 								models[ollamaModel.name] = modelInfo
@@ -104,7 +111,7 @@ export async function getOllamaModels(
 				)
 			}
 
-			await Promise.all(modelInfoPromises)
+			await Promise.allSettled(modelInfoPromises)
 		} else {
 			console.error(`Error parsing Ollama models response: ${JSON.stringify(parsedResponse.error, null, 2)}`)
 		}

@@ -156,7 +156,15 @@ export function unparsedNativeToolCallFallback(name: string, id: string): ToolUs
 export interface TaskOptions extends CreateTaskOptions {
 	orchestrationRoot?: boolean
 	onWorkerAsk?: () => void
-	workerPermissions?: Readonly<{ allowWorkerCommands: boolean; allowWorkerMcp: boolean; worktreeRoot?: string }>
+	workerPermissions?: Readonly<{
+		allowWorkerCommands: boolean
+		allowWorkerMcp: boolean
+		worktreeRoot?: string
+		fileScopes?: import("../orchestration/types").FileScopes
+		readOnly?: boolean
+		maxTokens?: number
+		maxCost?: number
+	}>
 	provider: ClineProvider
 	apiConfiguration: ProviderSettings
 	enableCheckpoints?: boolean
@@ -488,7 +496,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	didToolFailInCurrentTurn = false
 	didCompleteReadingStream = false
 	private _started = false
-	readonly orchestrationRoot: boolean
+	orchestrationRoot: boolean
 	private completionStatus: TaskCompletionStatus = TaskCompletionStatus.RUNNING
 	// No streaming parser is required.
 	assistantMessageParser?: undefined
@@ -615,6 +623,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						workerPermissions.allowWorkerCommands && (inherited?.allowWorkerCommands ?? true),
 					allowWorkerMcp: workerPermissions.allowWorkerMcp && (inherited?.allowWorkerMcp ?? true),
 					worktreeRoot: workerPermissions.worktreeRoot,
+					fileScopes: inherited?.fileScopes ?? workerPermissions.fileScopes,
+					readOnly: inherited?.readOnly || workerPermissions.readOnly,
+					maxTokens: workerPermissions.maxTokens,
+					maxCost: workerPermissions.maxCost,
 				}
 			: inherited
 		this.taskNumber = taskNumber
@@ -4004,15 +4016,19 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 							this.abortReason = cancelReason
 							await this.abortTask()
 						} else {
-							// Stream failed - log the error and retry with the same content
-							// The existing rate limiting will prevent rapid retries
-							console.error(
-								`[Task#${this.taskId}.${this.instanceId}] Stream failed, will retry: ${streamingFailedMessage}`,
+							// Retrying after a tool call can repeat an external side effect.
+							if (
+								this.didAlreadyUseTool ||
+								this.userMessageContent.length ||
+								this.assistantMessageContent.some((block) => block.type === "tool_use")
 							)
-
-							// Apply exponential backoff similar to first-chunk errors when auto-resubmit is enabled
+								throw error
 							const stateForBackoff = await this.providerRef.deref()?.getState()
-							if (stateForBackoff?.autoApprovalEnabled) {
+							if (!stateForBackoff?.autoApprovalEnabled || (currentItem.retryAttempt ?? 0) >= 3) {
+								const { response } = await this.ask("api_req_failed", streamingFailedMessage)
+								if (response !== "yesButtonClicked") throw error
+								await this.say("api_req_retried")
+							} else {
 								await this.backoffAndAnnounce(currentItem.retryAttempt ?? 0, error)
 
 								// Check if task was aborted during the backoff
@@ -4413,7 +4429,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 
 					// Check if we should auto-retry or prompt the user
 					// Reuse the state variable from above
-					if (state?.autoApprovalEnabled) {
+					if (state?.autoApprovalEnabled && (currentItem.retryAttempt ?? 0) < 3) {
 						// Auto-retry with backoff - don't persist failure message when retrying
 						await this.backoffAndAnnounce(
 							currentItem.retryAttempt ?? 0,
@@ -4451,8 +4467,8 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 						if (response === "yesButtonClicked") {
 							await this.say("api_req_retried")
 
-							// Push the same content back to retry
 							stack.push({
+								userMessageWasRemoved: true,
 								userContent: currentUserContent,
 								includeFileDetails: false,
 								retryAttempt: (currentItem.retryAttempt ?? 0) + 1,
@@ -5149,6 +5165,15 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			stateMode: state?.mode,
 			metadata,
 		})
+		const limits = this.workerPermissions
+		if (limits && (limits.maxTokens !== undefined || limits.maxCost !== undefined)) {
+			const usage = this.getTokenUsage()
+			if (
+				(limits.maxTokens !== undefined && usage.totalTokensIn + usage.totalTokensOut >= limits.maxTokens) ||
+				(limits.maxCost !== undefined && (usage.totalCost ?? 0) >= limits.maxCost)
+			)
+				throw new Error(t("common:workerSafety.budget"))
+		}
 		const stream = this.api.createMessage(
 			systemPrompt,
 			cleanConversationHistory as unknown as Anthropic.Messages.MessageParam[],
@@ -5201,7 +5226,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 
 			// note that this api_req_failed ask is unique in that we only present this option if the api hasn't streamed any content yet (ie it fails on the first chunk due), as it would allow them to hit a retry button. However if the api failed mid-stream, it could be in any arbitrary state where some tools may have executed, so that error is handled differently and requires cancelling the task entirely.
-			if (autoApprovalEnabled) {
+			if (autoApprovalEnabled && retryAttempt < 3) {
 				// Apply shared exponential backoff and countdown UX
 				await this.backoffAndAnnounce(retryAttempt, error)
 

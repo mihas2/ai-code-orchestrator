@@ -460,3 +460,90 @@ describe("OrchestrationService", () => {
 		)
 	})
 })
+
+describe("native batch resilience", () => {
+	const job = () => ({ ...input(), toolCallId: "tool", nodes: input().nodes.slice(0, 1) })
+	const event = { runId: "r", nodeId: "a", idempotencyKey: "done", status: "integrated" as const }
+	const executor = { start: async () => ({ taskId: "a", cancel: async () => undefined }) }
+	it.each([true, false])("settles on storage failure, persistent=%s", async (permanent) => {
+		const store = memory()
+		const service = new OrchestrationService(store.persistence, executor)
+		await service.start(job())
+		await service.dispatch("r")
+		const pending = service.joinBatch("r", "root")
+		const spy = vi.spyOn(store.persistence, "save")
+		if (permanent) spy.mockRejectedValue(new Error("disk"))
+		else spy.mockRejectedValueOnce(new Error("disk"))
+		const finish = service.handleChildEvent(event)
+		if (permanent) await expect(finish).rejects.toThrow("disk")
+		else await finish
+		const result = await pending
+		expect(result.run.status).toBe(permanent ? "failed" : "completed")
+		expect(result.events.filter((e) => e.idempotencyKey === "done")).toHaveLength(1)
+	})
+	it.each(["ready_to_integrate", "awaiting_review", "integrated"] as const)(
+		"recovers %s without spawning a worker",
+		async (status) => {
+			const store = memory()
+			const first = new OrchestrationService(store.persistence, executor)
+			await first.start(job())
+			await first.dispatch("r")
+			const disk = store.get()
+			disk.run.activeNodeIds = []
+			Object.assign(disk.nodes[0], {
+				status,
+				workspaceMode: "shared",
+				outputContract: { status: "completed", summary: "done", filesChanged: [] },
+			})
+			const start = vi.fn(executor.start)
+			const service = new OrchestrationService(store.persistence, { start })
+			await service.resumeBatch("r", "root")
+			expect((await service.getSnapshot("r")).run.status).toBe("completed")
+			expect(start).not.toHaveBeenCalled()
+		},
+	)
+	it("never launches a canceled route", async () => {
+		const store = memory()
+		let release!: () => void
+		const gate = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		const start = vi.fn(executor.start)
+		const resolve = vi.fn(async () => {
+			await gate
+			throw new Error("stale route")
+		})
+		const service = new OrchestrationService(store.persistence, { start }, undefined, { route: { resolve } })
+		await service.start(job())
+		const dispatch = service.dispatch("r")
+		await vi.waitFor(() => expect(resolve).toHaveBeenCalled())
+		await service.cancel("r", "root")
+		release()
+		await dispatch
+		expect(start).not.toHaveBeenCalled()
+		expect(store.get().run.activeNodeIds).toEqual([])
+		expect(store.get().run.status).toBe("canceled")
+	})
+	it.each([{ inputTokens: 11 }, { cost: 2 }])("rejects child overrun %j", async (usage) => {
+		const store = memory()
+		const service = new OrchestrationService(store.persistence, executor)
+		await service.start({ ...job(), settings: { ...settings, maxChildCost: 1 } })
+		await service.dispatch("r")
+		await service.handleChildEvent({ ...event, usage })
+		expect(store.get().nodes[0].error?.code).toBe("child_budget_exceeded")
+		expect(store.get().run.status).toBe("failed")
+	})
+})
+
+it.each(["allowWorkerCommands", "allowWorkerMcp"])("serializes unscoped worker access with %s", async (key) => {
+	const store = memory()
+	const start = vi.fn(async ({ node }) => ({ taskId: node.nodeId, cancel: async () => undefined }))
+	const service = new OrchestrationService(store.persistence, { maxParallel: 2, start })
+	const job = input()
+	job.nodes[1].dependsOn = []
+	job.settings = { ...settings, maxParallelWorkers: 2, [key]: true }
+	await service.start(job)
+	await service.dispatch("r")
+	expect(start).toHaveBeenCalledTimes(1)
+	await service.cancel("r", "root")
+})

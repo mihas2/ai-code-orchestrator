@@ -41,6 +41,7 @@ describe("generateImageTool", () => {
 			},
 			providerRef: {
 				deref: vi.fn().mockReturnValue({
+					convertToWebviewUri: (file: string) => "https://test.invalid/" + file,
 					getState: vi.fn().mockResolvedValue({
 						experiments: {
 							[EXPERIMENT_IDS.IMAGE_GENERATION]: true,
@@ -160,6 +161,7 @@ describe("generateImageTool", () => {
 				pushToolResult: mockPushToolResult,
 			})
 
+			expect(mockHandleError).not.toHaveBeenCalled()
 			// Should process the complete block
 			expect(mockAskApproval).toHaveBeenCalled()
 			expect(mockGenerateImage).toHaveBeenCalled()

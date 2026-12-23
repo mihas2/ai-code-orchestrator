@@ -96,6 +96,7 @@ export interface ExtensionMessage {
 		| "orchestrationSnapshot"
 		| "orchestrationEvent"
 		| "orchestrationWorkers"
+		| "orchestrationHistory"
 	text?: string
 	/** For fileContent: { path, content, error? } */
 	fileContent?: { path: string; content: string | null; error?: string }
@@ -261,6 +262,7 @@ export interface WorkerOverview {
 			queued: number
 		}
 		previous?: boolean
+		report?: { runId: string; nodeId: string }
 		waitingFor?: string[]
 		activity: Array<string | { ts: number; kind: string; text: string; partial?: boolean }>
 		result?: string
@@ -591,6 +593,8 @@ export interface WebviewMessage {
 		| "orchestrationRetry"
 		| "orchestrationReview"
 		| "orchestrationOpenTask"
+		| "orchestrationHistory"
+		| "orchestrationReport"
 		| "orchestrationViewDiff"
 		| "orchestrationApprovePlan"
 		| "orchestrationPreviewIntegration"
