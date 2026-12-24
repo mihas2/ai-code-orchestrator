@@ -178,6 +178,8 @@ export interface OrchestrationEvent {
 	payload: Readonly<Record<string, unknown>>
 }
 export interface OrchestrationSnapshot {
+	/** Compare-and-swap token. Multiple saves may share one event sequence. */
+	storageRevision?: string
 	run: OrchestrationRun
 	nodes: OrchestrationNode[]
 	events: OrchestrationEvent[]
@@ -255,6 +257,7 @@ export interface OrchestrationExecutor {
 	}): Promise<ReviewFinding[]>
 }
 export interface ArtifactDescriptor {
+	resultTree?: string
 	baseTree?: string
 	changedFiles?: string[]
 	ref: string
@@ -340,7 +343,7 @@ export interface IntegrationAdapter {
 		parentArtifacts?: readonly ArtifactDescriptor[]
 		parentNodeId?: string
 		childNodeId?: string
-	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string }>
+	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string; alreadyApplied?: boolean }>
 	integrate(input: {
 		run: Readonly<OrchestrationRun>
 		node: Readonly<OrchestrationNode>
