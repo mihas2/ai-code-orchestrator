@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { GitWorkerWorkspaceRegistry } from "../workerIsolation"
 import { GitIntegrationAdapter } from "../integrationAdapter"
+import { FileOrchestrationPersistence } from "../filePersistence"
+import { OrchestrationService } from "../service"
 import { coordinateIntegration } from "../reviewIntegration"
 import type { OrchestrationNode, OrchestrationRun } from "../types"
 
@@ -101,6 +103,11 @@ describe("isolated patches", () => {
 		expect(result.status, result.message).toBe("integrated")
 		expect(await fs.readFile(path.join(cwd, "src/тест 1.bin"))).toEqual(data)
 		await expect(read(cwd)).rejects.toMatchObject({ code: "ENOENT" })
+		const replay = () => coordinateIntegration({ ...input(), adapter: new GitIntegrationAdapter(cwd), artifacts })
+		expect((await replay()).status).toBe("integrated")
+		await write(cwd, "src/file.txt", "recreated")
+		expect((await replay()).status).toBe("blocked")
+		expect(await read(cwd)).toBe("recreated")
 	})
 	it("lets a successor extend an integrated file without restaging unrelated edits", async () => {
 		await init()
@@ -188,6 +195,95 @@ describe("verified worktree cleanup", () => {
 				if ((await git("worktree", "list", "--porcelain")).includes(worker.path))
 					await git("worktree", "remove", "--force", worker.path)
 			}
+		},
+	)
+})
+
+describe("restart recovery", () => {
+	it("finishes a real persisted approval on restart without running a worker or applying twice", async () => {
+		await init()
+		const worker = await allocate()
+		await write(worker.path, "src/file.txt", "expected\n")
+		const artifacts = await registry.capture(worker.workerId, scopes)
+		await registry.release(worker.workerId, true)
+		const disk = () =>
+			new FileOrchestrationPersistence(path.join(cwd, ".git"), {
+				get: () => undefined,
+				update: async () => undefined,
+			})
+		const { run, node } = input()
+		Object.assign(run, {
+			rootTaskId: "root",
+			toolCallId: "tool",
+			eventSequence: 6,
+			status: "integrating",
+			activeNodeIds: [],
+			goal: "edit",
+		})
+		Object.assign(node, {
+			status: "ready_to_integrate",
+			timestamps: {},
+			workspaceMode: "isolated",
+			artifactRefs: artifacts.map((a) => a.ref),
+		})
+		await disk().save({ run, nodes: [node], artifacts, pendingApproval: "integration", events: [], capturedAt: 1 })
+		// Simulate process loss after Git has returned, before the next snapshot save.
+		expect((await coordinateIntegration({ ...input(), artifacts })).status).toBe("integrated")
+		const integration = new GitIntegrationAdapter(cwd)
+		const apply = vi.spyOn(integration, "integrate")
+		const start = vi.fn(async () => {
+			throw new Error("worker must not restart")
+		})
+		const reopened = new OrchestrationService(disk(), { start }, undefined, { integration })
+		await reopened.resumeBatch("run", "root")
+		const final = await disk().load("run")
+		expect(final?.run.status).toBe("completed")
+		expect(final?.nodes[0].status).toBe("integrated")
+		expect(final?.pendingApproval).toBeUndefined()
+		expect(final?.integrationResults).toHaveLength(1)
+		expect(apply).not.toHaveBeenCalled()
+		expect(start).not.toHaveBeenCalled()
+		expect(await git("show", ":src/file.txt")).toBe("expected")
+	})
+	it("finds only this interrupted attempt and leaves dirty files alone", async () => {
+		await init()
+		const worker = await allocate()
+		await write(worker.path, "src/file.txt", "unfinished")
+		const reopened = new GitWorkerWorkspaceRegistry(cwd)
+		expect(await reopened.findRetained("run", "worker", 2)).toBeUndefined()
+		expect(await reopened.findRetained("other", "worker", 1)).toBeUndefined()
+		expect(await reopened.findRetained("run", "worker", 1)).toBe(await fs.realpath(worker.path))
+		expect(await read(worker.path)).toBe("unfinished")
+		await registry.release(worker.workerId, true)
+		expect(await reopened.findRetained("run", "worker", 1)).toBeUndefined()
+	})
+
+	it.each(["applied", "unstaged", "staged", "unapproved", "recreated", "wrong attempt"])(
+		"recognizes only the approved result after restart: %s",
+		async (mode) => {
+			await init()
+			const worker = await allocate()
+			await write(worker.path, "src/file.txt", "agent\n")
+			await write(worker.path, "src/new.bin", Buffer.from([0, 255]))
+			const artifacts = await registry.capture(worker.workerId, scopes)
+			await registry.release(worker.workerId, true)
+			if (mode === "unapproved") {
+				await git("apply", "--index", path.join(cwd, ".git", artifacts[0].ref))
+			} else {
+				expect((await coordinateIntegration({ ...input(), artifacts })).status).toBe("integrated")
+			}
+			await write(cwd, "unrelated", "mine")
+			await git("add", "unrelated")
+			if (mode === "unstaged" || mode === "staged") await write(cwd, "src/file.txt", "manual\n")
+			if (mode === "staged") await git("add", "src/file.txt")
+			if (mode === "recreated") await write(cwd, "src/new.bin", "manual")
+			const retry = { ...input(), adapter: new GitIntegrationAdapter(cwd), artifacts }
+			if (mode === "wrong attempt") retry.node.attempt++
+			const before = await git("write-tree")
+			const outcome = await coordinateIntegration(retry)
+			expect(outcome.status).toBe(mode === "applied" ? "integrated" : "blocked")
+			expect(await git("write-tree")).toBe(before)
+			expect(await read(cwd)).toBe(mode === "staged" || mode === "unstaged" ? "manual\n" : "agent\n")
 		},
 	)
 })
