@@ -5,7 +5,7 @@ import { OpenAiNativeHandler } from "../openai-native"
 import type { ApiHandlerOptions } from "../../../shared/api"
 
 describe("OpenAiHandler native tools", () => {
-	it("includes tools in request when tools are provided via metadata (regression test)", async () => {
+	it.each([undefined, false, true])("sends tools with parallel calls set to %s", async (openAiParallelToolCalls) => {
 		const mockCreate = vi.fn().mockImplementationOnce(() => ({
 			[Symbol.asyncIterator]: async function* () {
 				yield {
@@ -20,6 +20,7 @@ describe("OpenAiHandler native tools", () => {
 			openAiApiKey: "test-key",
 			openAiBaseUrl: "https://example.com/v1",
 			openAiModelId: "test-model",
+			openAiParallelToolCalls,
 			openAiCustomModelInfo: {
 				maxTokens: 4096,
 				contextWindow: 128000,
@@ -61,7 +62,7 @@ describe("OpenAiHandler native tools", () => {
 						function: expect.objectContaining({ name: "test_tool" }),
 					}),
 				]),
-				parallel_tool_calls: true,
+				parallel_tool_calls: openAiParallelToolCalls === true,
 			}),
 			expect.anything(),
 		)

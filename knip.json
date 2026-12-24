@@ -12,7 +12,7 @@
 	],
 	"workspaces": {
 		"src": {
-			"entry": ["extension.ts"],
+			"entry": ["extension.ts", "shared/modes-browser.ts"],
 			"project": ["**/*.ts"]
 		},
 		"webview-ui": {

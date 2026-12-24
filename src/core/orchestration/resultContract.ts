@@ -1,5 +1,6 @@
 import fs from "fs"
 import path from "path"
+import { minimatch } from "minimatch"
 import { z } from "zod"
 
 import type { BudgetUsage, FileScopes, ResultContract } from "./types"
@@ -173,7 +174,14 @@ function normalizeRelative(file: string, cwd: string, field: string) {
 export function matchesScope(file: string, scope: string): boolean {
 	const normalized = scope.replace(/^\.\//, "").replace(/\\/g, "/").replace(/\/$/, "")
 	if (scope === "." || normalized === "") return true
-	if (/[!*?\[\]{}()]/.test(normalized)) return path.matchesGlob(file, normalized)
+	if (/[!*?\[\]{}()]/.test(normalized))
+		return minimatch(file, normalized, {
+			// Match a single normalized path. A leading ! must not invert a permission.
+			nonegate: true,
+			nocomment: true,
+			platform: "linux",
+			nocase: process.platform === "win32",
+		})
 	return file === normalized || file.startsWith(`${normalized}/`)
 }
 

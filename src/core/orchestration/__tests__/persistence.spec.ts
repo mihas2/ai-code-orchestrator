@@ -164,3 +164,29 @@ it("ships the same worker safety placeholders in every locale", async () => {
 		expect(ui.roles.fields.useWorkerWorktrees.length).toBeGreaterThan(0)
 	}
 })
+
+it("rejects stale windows even at equal or higher event sequences and after deletion", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "aico-revisions-"))
+	try {
+		const state = stateWith(undefined)
+		const a = new FileOrchestrationPersistence(dir, state)
+		const b = new FileOrchestrationPersistence(dir, state)
+		const run = snapshot("race")
+		run.run.rootTaskId = "root"
+		await a.save(run)
+		const stale = (await b.load("race"))!
+		run.run.status = "completed"
+		await a.save(run)
+		await a.save(run)
+		stale.run.status = "canceled"
+		await expect(b.save(stale)).rejects.toThrow("Stale")
+		stale.run.eventSequence++
+		await expect(b.save(stale)).rejects.toThrow("Stale")
+		expect((await b.load("race"))!.run.status).toBe("completed")
+		await a.removeFinished("root")
+		await expect(b.save(stale)).rejects.toThrow("Stale")
+		expect(await a.load("race")).toBeUndefined()
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true })
+	}
+})

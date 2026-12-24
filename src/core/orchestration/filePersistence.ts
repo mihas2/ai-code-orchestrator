@@ -134,11 +134,16 @@ export class FileOrchestrationPersistence implements OrchestrationPersistence {
 		const file = this.file(s)
 		await this.locked(file, async () => {
 			const previous = await this.read(file)
-			if (previous && previous.run.eventSequence > s.run.eventSequence)
+			if (
+				previous?.storageRevision !== s.storageRevision ||
+				(previous && previous.run.eventSequence > s.run.eventSequence)
+			)
 				throw new Error("Stale orchestration snapshot")
 			const events = [...(s.events.length ? s.events : (previous?.events ?? []))]
 			if (event && !events.some((e) => e.idempotencyKey === event.idempotencyKey)) events.push(event)
-			await replaceFile(file, JSON.stringify({ ...s, events: events.slice(-1000) }))
+			const storageRevision = randomUUID()
+			await replaceFile(file, JSON.stringify({ ...s, storageRevision, events: events.slice(-1000) }))
+			s.storageRevision = storageRevision
 			this.completed.delete(file)
 		})
 	}
