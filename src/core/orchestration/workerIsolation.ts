@@ -29,6 +29,12 @@ export interface WorkerWorkspace {
 	attempt: number
 }
 
+function workerKey(runId: string, nodeId: string, attempt: number) {
+	return createHash("sha256")
+		.update(JSON.stringify([runId, nodeId, attempt]))
+		.digest("hex")
+}
+
 async function git(cwd: string, ...args: string[]) {
 	const { stdout } = await exec("git", args, {
 		cwd,
@@ -57,9 +63,7 @@ export class GitWorkerWorkspaceRegistry {
 		attempt: number,
 		isolated = false,
 	): Promise<WorkerWorkspace | SharedWorkspace> {
-		const workerId = createHash("sha256")
-			.update(JSON.stringify([runId, nodeId, attempt]))
-			.digest("hex")
+		const workerId = workerKey(runId, nodeId, attempt)
 		if (!isolated) return { workerId, path: this.repository, isolated: false }
 		const existing = this.workers.get(workerId) ?? this.allocating.get(workerId)
 		if (existing) return existing
@@ -114,6 +118,10 @@ export class GitWorkerWorkspaceRegistry {
 				nodeId,
 				attempt,
 			}
+			// Git removes this private admin directory together with the linked worktree.
+			// Write before handing the checkout to the task. Never put metadata in its diff.
+			const admin = await revision(directory, "rev-parse", "--absolute-git-dir")
+			await fs.writeFile(path.join(admin, "aico-owner"), workerId, { flag: "wx", mode: 0o600 })
 			this.workers.set(workerId, workspace)
 			return workspace
 		} catch (error) {
@@ -121,6 +129,30 @@ export class GitWorkerWorkspaceRegistry {
 			else await fs.rmdir(directory).catch(() => undefined)
 			throw error
 		}
+	}
+
+	/** Discover interrupted checkouts without adopting, resetting or removing them. */
+	async findRetained(runId: string, nodeId: string, attempt: number) {
+		const workerId = workerKey(runId, nodeId, attempt)
+		const common = await revision(this.repository, "rev-parse", "--git-common-dir")
+		const dir = path.resolve(this.repository, common, "worktrees")
+		const entries = await fs.readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return []
+			throw error
+		})
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue
+			const admin = path.join(dir, entry.name)
+			const owner = await fs.readFile(path.join(admin, "aico-owner"), "utf8").catch(() => undefined)
+			if (owner !== workerId) continue
+			// Verify both sides of Git's link. A stale record must not identify a reused directory.
+			const link = (await fs.readFile(path.join(admin, "gitdir"), "utf8")).trimEnd()
+			if (!path.isAbsolute(link) || path.basename(link) !== ".git" || !(await fs.lstat(link)).isFile()) continue
+			const target = (await fs.readFile(link, "utf8")).trimEnd()
+			if (target.startsWith("gitdir: ") && path.resolve(path.dirname(link), target.slice(8)) === admin)
+				return path.dirname(link)
+		}
+		return undefined
 	}
 
 	/** Freeze the actual changes before releasing the checkout. Never use model-supplied patch paths. */
@@ -172,6 +204,7 @@ export class GitWorkerWorkspaceRegistry {
 				ref,
 				path: changedFiles[0],
 				changedFiles,
+				resultTree: tree,
 				baseHash,
 				baseTree,
 				runId,
