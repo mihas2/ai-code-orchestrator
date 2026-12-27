@@ -396,9 +396,9 @@
 		"support": "Dukung AI Code Orchestrator dengan memberi kami bintang di <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} membuat kerja dengan peran lebih dapat diprediksi dan kontrol sehari-hari lebih andal.",
-			"continuity": "Berhenti, Ringkas Konteks, dan tautan subtugas kini berfungsi sesuai harapan, dan masalah pada pemanggilan alat ditampilkan dengan jelas alih-alih gagal diam-diam.",
-			"alternatives": "Setiap peran memiliki profil dan modelnya sendiri, tidak bergantung pada chat.",
+			"intro": "Di versi {{version}}, agen dapat mengerjakan tugas yang tidak saling bergantung secara paralel.",
+			"continuity": "Buka kartu agen di obrolan utama untuk melihat progres, menjawab pertanyaan, atau menghentikan agen tersebut.",
+			"alternatives": "Agar setiap agen memiliki salinan kerja sendiri, aktifkan Git worktree di Pengaturan → Mode.",
 			"signoff": "Selamat berkoding!"
 		},
 		"release": {
