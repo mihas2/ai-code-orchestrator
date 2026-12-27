@@ -371,9 +371,9 @@
 		"support": "Apoie o AI Code Orchestrator nos dando uma estrela no <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} torna o trabalho com papéis mais previsível e os controles do dia a dia mais confiáveis.",
-			"continuity": "Parar, Condensar contexto e os links para subtarefas funcionam como esperado, e problemas com chamadas de ferramentas são mostrados claramente em vez de falharem em silêncio.",
-			"alternatives": "Cada papel mantém seu próprio perfil e modelo, independentemente do chat.",
+			"intro": "Na versão {{version}}, os agentes podem executar tarefas independentes em paralelo.",
+			"continuity": "Abra o cartão de um agente no chat principal para acompanhar o progresso, responder a perguntas ou interromper o agente.",
+			"alternatives": "Para que cada agente tenha sua própria cópia de trabalho, ative os worktrees do Git em Configurações → Modos.",
 			"signoff": "Bom desenvolvimento!"
 		},
 		"release": {
