@@ -371,9 +371,9 @@
 		"support": "<githubLink>GitHub</githubLink>でスターを付けてAI Code Orchestratorを応援してください。",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} では、ロールでの作業がより予測しやすくなり、日常の操作がより確実になりました。",
-			"continuity": "停止、コンテキストの圧縮、サブタスクへのリンクが期待どおりに動作し、ツール呼び出しの問題は黙って失敗せず、はっきり表示されます。",
-			"alternatives": "各ロールはチャットとは独立して、それぞれのプロファイルとモデルを保持します。",
+			"intro": "バージョン {{version}} では、複数のエージェントが独立したタスクを並行して実行できます。",
+			"continuity": "メインチャットでエージェントのカードを開くと、進捗の確認、質問への回答、そのエージェントの停止ができます。",
+			"alternatives": "エージェントごとに作業コピーを分けるには、「設定」→「モード」で Git worktreeを有効にしてください。",
 			"signoff": "快適なコーディングを！"
 		},
 		"release": {

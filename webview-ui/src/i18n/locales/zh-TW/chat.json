@@ -397,9 +397,9 @@
 		"support": "請在 <githubLink>GitHub</githubLink> 上給 AI Code Orchestrator 星星支持我們。",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} 讓角色協作更可預期，日常操作更可靠。",
-			"continuity": "停止、壓縮上下文和子任務連結現在都能如預期運作，工具呼叫出現問題時會清楚顯示，而不是無聲無息地失敗。",
-			"alternatives": "每個角色都有獨立於聊天的設定檔和模型。",
+			"intro": "從 {{version}} 版起，多個代理可以平行處理彼此獨立的任務。",
+			"continuity": "在主聊天室展開代理的卡片，即可查看進度、回答問題或停止該代理。",
+			"alternatives": "若要讓每個代理使用獨立的工作副本，請在「設定 → 模式」中啟用 Git worktree。",
 			"signoff": "祝編碼愉快！"
 		},
 		"release": {

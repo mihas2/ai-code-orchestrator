@@ -371,9 +371,9 @@
 		"support": "<githubLink>GitHub</githubLink>'da yıldız vererek AI Code Orchestrator'u destekle.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}}, rollerle çalışmayı daha öngörülebilir ve günlük kontrolleri daha güvenilir hâle getiriyor.",
-			"continuity": "Durdurma, bağlamı sıkıştırma ve alt görev bağlantıları beklendiği gibi çalışıyor; araç çağrılarındaki sorunlar sessizce başarısız olmak yerine açıkça gösteriliyor.",
-			"alternatives": "Her rol, sohbetten bağımsız olarak kendi profilini ve modelini korur.",
+			"intro": "{{version}} sürümünde ajanlar birbirinden bağımsız görevleri paralel olarak yürütebilir.",
+			"continuity": "İlerlemeyi görmek, soruları yanıtlamak veya bir ajanı durdurmak için ana sohbette o ajanın kartını açın.",
+			"alternatives": "Her ajanın ayrı bir çalışma kopyası kullanması için Ayarlar → Modlar bölümünde Git worktree özelliğini etkinleştirin.",
 			"signoff": "İyi kodlamalar!"
 		},
 		"release": {

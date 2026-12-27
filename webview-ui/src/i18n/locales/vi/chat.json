@@ -371,9 +371,9 @@
 		"support": "Hãy ủng hộ AI Code Orchestrator bằng cách gắn sao cho chúng tôi trên <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} giúp làm việc với các vai trò dễ đoán hơn và các thao tác hằng ngày đáng tin cậy hơn.",
-			"continuity": "Dừng, Nén ngữ cảnh và liên kết tới tác vụ con giờ hoạt động đúng như mong đợi, và các lỗi gọi công cụ được hiển thị rõ ràng thay vì âm thầm thất bại.",
-			"alternatives": "Mỗi vai trò giữ hồ sơ và mô hình riêng, độc lập với cuộc trò chuyện.",
+			"intro": "Trong phiên bản {{version}}, các tác nhân có thể thực hiện song song các nhiệm vụ độc lập.",
+			"continuity": "Mở thẻ của tác nhân trong cuộc trò chuyện chính để xem tiến độ, trả lời câu hỏi hoặc dừng tác nhân đó.",
+			"alternatives": "Để mỗi tác nhân có một bản sao làm việc riêng, hãy bật Git worktree trong Cài đặt → Chế độ.",
 			"signoff": "Chúc bạn lập trình vui vẻ!"
 		},
 		"release": {
