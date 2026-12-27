@@ -187,7 +187,7 @@ export class ClineProvider
 
 	public isViewLaunched = false
 	public settingsImportedAt?: number
-	public readonly latestAnnouncementId = "1.3.5-release" // Release announcement shown once after updating.
+	public readonly latestAnnouncementId = "1.4.0-release" // Release announcement shown once after updating.
 	public readonly providerSettingsManager: ProviderSettingsManager
 	public readonly customModesManager: CustomModesManager
 	private orchestrationService?: OrchestrationService
