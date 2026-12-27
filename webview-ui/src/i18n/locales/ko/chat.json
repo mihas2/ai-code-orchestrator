@@ -371,9 +371,9 @@
 		"support": "<githubLink>GitHub</githubLink>에서 별표를 눌러 AI Code Orchestrator를 응원해 주세요.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}}는 역할 작업을 더 예측 가능하게, 일상적인 조작을 더 안정적으로 만들어 줍니다.",
-			"continuity": "중지, 컨텍스트 압축, 하위 작업 링크가 기대대로 동작하며, 도구 호출 문제는 조용히 실패하지 않고 명확하게 표시됩니다.",
-			"alternatives": "각 역할은 채팅과 독립적으로 자체 프로필과 모델을 유지합니다.",
+			"intro": "{{version}} 버전에서는 여러 에이전트가 서로 독립적인 작업을 병렬로 수행할 수 있습니다.",
+			"continuity": "기본 채팅에서 에이전트 카드를 열어 진행 상황을 확인하고 질문에 답하거나 해당 에이전트를 중지할 수 있습니다.",
+			"alternatives": "에이전트마다 별도의 작업 사본을 사용하려면 설정 → 모드에서 Git worktree를 켜세요.",
 			"signoff": "즐거운 코딩 되세요!"
 		},
 		"release": {
