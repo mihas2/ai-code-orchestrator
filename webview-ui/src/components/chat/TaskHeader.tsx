@@ -17,7 +17,7 @@ import { vscode } from "@src/utils/vscode"
 import Thumbnails from "../common/Thumbnails"
 
 import { TaskActions } from "./TaskActions"
-import { ContextWindowProgress } from "./ContextWindowProgress"
+import { ContextUsageRows } from "./ContextWindowProgress"
 import { Mention } from "./Mention"
 import { TodoListDisplay } from "./TodoListDisplay"
 import { LucideIconButton } from "./LucideIconButton"
@@ -305,41 +305,14 @@ const TaskHeader = ({
 						<div className="pt-3 mt-2 -mx-2.5 px-2.5 border-t border-vscode-sideBar-background">
 							<table className="w-full text-sm">
 								<tbody>
-									{contextWindow > 0 && (
-										<tr>
-											<th
-												className="font-medium text-left align-top w-1 whitespace-nowrap pr-3 h-[24px]"
-												data-testid="context-window-label">
-												{t("chat:task.contextWindow")}
-											</th>
-											<td className="font-light align-top">
-												<div className={`max-w-md -mt-1.5 flex flex-nowrap gap-1`}>
-													<ContextWindowProgress
-														contextWindow={contextWindow}
-														contextTokens={contextTokens || 0}
-														maxTokens={maxTokens || undefined}
-													/>
-													{condenseButton}
-												</div>
-											</td>
-										</tr>
-									)}
-
-									<tr>
-										<th className="font-medium text-left align-top w-1 whitespace-nowrap pr-3 h-[24px]">
-											{t("chat:task.tokens")}
-										</th>
-										<td className="font-light align-top">
-											<div className="flex items-center gap-1 flex-wrap">
-												{typeof tokensIn === "number" && tokensIn > 0 && (
-													<span>↑ {formatLargeNumber(tokensIn)}</span>
-												)}
-												{typeof tokensOut === "number" && tokensOut > 0 && (
-													<span>↓ {formatLargeNumber(tokensOut)}</span>
-												)}
-											</div>
-										</td>
-									</tr>
+									<ContextUsageRows
+										contextWindow={contextWindow}
+										contextTokens={contextTokens || 0}
+										maxTokens={maxTokens || undefined}
+										tokensIn={tokensIn}
+										tokensOut={tokensOut}
+										condenseButton={condenseButton}
+									/>
 
 									{((typeof cacheReads === "number" && cacheReads > 0) ||
 										(typeof cacheWrites === "number" && cacheWrites > 0)) && (

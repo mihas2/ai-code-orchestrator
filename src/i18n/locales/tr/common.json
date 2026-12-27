@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Değişiklikler {{path}} konumunda saklandı",
+		"shared": "Worktree kullanılamıyor. Ajanlar proje klasörünü paylaşıyor.",
+		"interrupted": "Ajan durduruldu. Yeniden denemeden önce değişiklikleri kontrol edin.",
+		"budget": "Ajan bütçesi tükendi.",
+		"storage": "Kaydedilemedi. Disk alanını ve yazma izinlerini kontrol edin.",
+		"apply": "{{tasks}} — {{files}} dosya. Değişiklikler uygulansın ve dizine eklensin mi?",
+		"approve": "Uygula",
+		"preview": "Yamayı göster",
+		"cancel": "Çalışmayı iptal et"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Düzenleyicinizde tam bir AI geliştirici ekibi."

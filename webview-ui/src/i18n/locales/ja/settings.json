@@ -999,10 +999,11 @@
 		"inheritPrimary": "プライマリモデルを継承",
 		"save": "ロール設定を保存",
 		"fields": {
+			"useWorkerWorktrees": "Git worktree でエージェントを分離する",
 			"maxParallelWorkers": "並列ワーカーの最大数",
 			"maxDepth": "最大深度",
 			"maxReworkAttempts": "再作業の最大試行回数",
-			"timeoutMs": "タイムアウト (ms)",
+			"timeoutMs": "サブタスクのアイドルタイムアウト（ミリ秒）",
 			"maxRunTokens": "実行あたりの最大トークン数",
 			"maxRunCost": "実行あたりの最大コスト",
 			"maxChildTokens": "子タスクの最大トークン数",

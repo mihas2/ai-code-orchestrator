@@ -1,17 +1,32 @@
 import { describe, expect, it, vi } from "vitest"
 import EventEmitter from "events"
+import { Task } from "../../task/Task"
+vi.mock("../../task/Task", () => ({ Task: vi.fn() }))
 
 import { AiCodeOrchestratorEventName } from "@ai-code-orchestrator/types"
+import { webviewMessageHandler } from "../webviewMessageHandler"
+import { GitIntegrationAdapter } from "../../orchestration/integrationAdapter"
 import { ClineProvider } from "../ClineProvider"
 import type { StartOrchestrationInput } from "../../orchestration/types"
 
+const capture = vi.hoisted(() =>
+	vi.fn(async (): Promise<import("../../orchestration/types").ArtifactDescriptor[]> => []),
+)
 vi.mock("../../orchestration/workerIsolation", () => ({
 	GitWorkerWorkspaceRegistry: class {
 		constructor(_repository: string) {}
-		async allocate(runId: string, nodeId: string, attempt: number) {
-			return { workerId: `${runId}-${nodeId}-${attempt}`, path: "/isolated/worker", baseHash: "test-base" }
+		async allocate(runId: string, nodeId: string, attempt: number, isolated: boolean) {
+			return {
+				isolated,
+				workerId: `${runId}-${nodeId}-${attempt}`,
+				path: "/isolated/worker",
+				baseHash: "test-base",
+			}
 		}
-		async release() {}
+		capture = capture
+		async releaseIfSafe() {
+			return true
+		}
 	},
 }))
 
@@ -38,6 +53,7 @@ function providerBoundary(enabled: boolean, mode: string) {
 	const provider = Object.create(ClineProvider.prototype) as ClineProvider
 	Object.defineProperty(provider, "cwd", { value: process.cwd(), configurable: true })
 	Object.assign(provider, {
+		clineStack: [],
 		outputChannel: { appendLine: vi.fn() },
 		context: {
 			globalState: {
@@ -303,7 +319,21 @@ const resultContract = {
 }
 
 describe("ClineProvider TaskCompleted result boundary", () => {
-	it("extracts completion history and reaches ready_to_integrate with usage", async () => {
+	it.each(["shared", "report", "patch"])("requests approval only for actual isolated changes (%s)", async (kind) => {
+		const isolated = kind !== "shared"
+		const patch = kind === "patch"
+		if (patch)
+			capture.mockResolvedValueOnce([
+				{
+					runId: "run",
+					nodeId: "node",
+					attempt: 1,
+					ref: "worker.patch",
+					path: "example.go",
+					changedFiles: ["example.go"],
+					preserved: true,
+				},
+			])
 		const provider = providerBoundary(true, "orchestrator") as any
 		const child = Object.assign(new EventEmitter(), {
 			taskId: "child",
@@ -317,9 +347,17 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			apiConversationHistory: [],
 			abortTask: vi.fn(async () => undefined),
 		})
-		provider.getCurrentTask = vi.fn(() => ({ taskId: "root" }))
+		const root = Object.assign(new EventEmitter(), {
+			taskId: "root",
+			say: vi.fn(),
+			finishOrchestration: vi.fn(),
+			getTokenUsage: vi.fn(),
+		})
+		provider.getCurrentTask = vi.fn(() => root)
+		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
 			currentApiConfigName: "default",
+			organizationAllowList: { allowAll: true },
 			autoApprovalEnabled: false,
 			alwaysAllowReadOnly: false,
 			alwaysAllowReadOnlyOutsideWorkspace: false,
@@ -333,10 +371,31 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			alwaysAllowFollowupQuestions: false,
 			followupAutoApproveTimeoutMs: 0,
 		}))
-		provider.delegateParentAndOpenChild = vi.fn(async () => child)
+		vi.mocked(Task).mockImplementationOnce(
+			() =>
+				Object.assign(child, {
+					runWorker: vi.fn(() => new Promise<void>(() => {})),
+					dispose: vi.fn(),
+				}) as unknown as Task,
+		)
 		const service = await provider.getOrchestrationService()
-		await service.start({ ...input, settings: { ...settings, requireIntegrationApproval: true } })
+		await service.start({
+			...input,
+			nodes: input.nodes.map((node) => ({
+				...node,
+				inputContract: { ...node.inputContract, fileScopes: { include: ["example.go"], exclude: [] } },
+			})),
+			settings: {
+				...settings,
+				conflictPolicy: "isolated",
+				...(isolated ? { useWorkerWorktrees: true } : {}),
+				requireIntegrationApproval: true,
+			},
+		})
 		await service.dispatch("run")
+		expect(vi.mocked(Task).mock.calls.at(-1)?.[0].workerPermissions?.worktreeRoot).toBe(
+			isolated ? "/isolated/worker" : undefined,
+		)
 		child.emit(
 			AiCodeOrchestratorEventName.TaskCompleted,
 			"child",
@@ -345,8 +404,47 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		)
 		await new Promise((resolve) => setImmediate(resolve))
 		const snapshot = await service.getSnapshot("run")
-		expect(snapshot.nodes[0].status).toBe("ready_to_integrate")
-		expect(snapshot.nodes[0].outputContract).toEqual({ ...resultContract, filesRead: [], filesChanged: [] })
+		expect(snapshot.nodes[0].status).toBe(patch ? "ready_to_integrate" : "integrated")
+		if (patch) {
+			expect(provider.getWorkerOverview().integration).toEqual({
+				sequence: snapshot.run.eventSequence,
+				files: ["example.go"],
+			})
+			await expect(service.approveIntegration("run", "root", snapshot.run.eventSequence - 1)).rejects.toThrow(
+				"Stale",
+			)
+			expect(snapshot.pendingApproval).toBe("integration")
+			const check = vi
+				.spyOn(GitIntegrationAdapter.prototype, "check")
+				.mockResolvedValue({ safe: true, conflicts: [] })
+			const integrate = vi
+				.spyOn(GitIntegrationAdapter.prototype, "integrate")
+				.mockResolvedValue({ artifactRefs: ["worker.patch"] })
+			try {
+				await webviewMessageHandler(provider, {
+					type: "orchestrationApproveIntegration",
+					orchestrationRunId: "run",
+					orchestrationSequence: provider.getWorkerOverview().integration.sequence,
+				})
+				expect(integrate).toHaveBeenCalledOnce()
+				expect(provider.getWorkerOverview().integration).toBeUndefined()
+				expect(snapshot.run.status).toBe("completed")
+				expect(root.finishOrchestration).toHaveBeenCalledOnce()
+			} finally {
+				check.mockRestore()
+				integrate.mockRestore()
+			}
+		} else {
+			expect(snapshot.pendingApproval).toBeUndefined()
+			expect(snapshot.run.status).toBe("completed")
+			expect(root.finishOrchestration).toHaveBeenCalledWith("completion_result", "completed")
+		}
+		expect(snapshot.nodes[0].outputContract).toEqual({
+			...resultContract,
+			filesRead: [],
+			filesChanged: patch ? ["example.go"] : [],
+			artifactRefs: patch ? ["worker.patch"] : [],
+		})
 		expect(snapshot.run.budget.used).toMatchObject({ inputTokens: 7, outputTokens: 3, cost: 0.2 })
 	})
 
@@ -357,9 +455,17 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			clineMessages: [],
 			apiConversationHistory: [],
 		})
-		provider.getCurrentTask = vi.fn(() => ({ taskId: "root" }))
+		const root = Object.assign(new EventEmitter(), {
+			taskId: "root",
+			say: vi.fn(),
+			finishOrchestration: vi.fn(),
+			getTokenUsage: vi.fn(),
+		})
+		provider.getCurrentTask = vi.fn(() => root)
+		provider.postStateToWebview = vi.fn(async () => undefined)
 		provider.getState = vi.fn(async () => ({
 			currentApiConfigName: "default",
+			organizationAllowList: { allowAll: true },
 			autoApprovalEnabled: false,
 			alwaysAllowReadOnly: false,
 			alwaysAllowReadOnlyOutsideWorkspace: false,
@@ -373,7 +479,13 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 			alwaysAllowFollowupQuestions: false,
 			followupAutoApproveTimeoutMs: 0,
 		}))
-		provider.delegateParentAndOpenChild = vi.fn(async () => child)
+		vi.mocked(Task).mockImplementationOnce(
+			() =>
+				Object.assign(child, {
+					runWorker: vi.fn(() => new Promise<void>(() => {})),
+					dispose: vi.fn(),
+				}) as unknown as Task,
+		)
 		const service = await provider.getOrchestrationService()
 		await service.start(input)
 		await service.dispatch("run")
@@ -388,4 +500,36 @@ describe("ClineProvider TaskCompleted result boundary", () => {
 		expect(snapshot.nodes[0].status).toBe("failed")
 		expect(snapshot.nodes[0].error?.code).toBe("result_contract_unavailable")
 	})
+})
+
+it("updates native delegation on root mode changes only", async () => {
+	const provider = providerBoundary(true, "code") as any
+	provider.taskHistoryStore = { get: () => undefined }
+	provider.getGlobalState = () => []
+	const root = { taskId: "root", emit: vi.fn(), orchestrationRoot: false }
+	await provider.switchRuntimeMode(root, "orchestrator")
+	expect(root.orchestrationRoot).toBe(true)
+	await provider.switchRuntimeMode(root, "code")
+	expect(root.orchestrationRoot).toBe(false)
+	const child = { ...root, parentTaskId: "root", taskId: "child" }
+	await provider.switchRuntimeMode(child, "orchestrator")
+	expect(child.orchestrationRoot).toBe(false)
+})
+
+it("loads only the requested history page and never exposes live actions", async () => {
+	const provider = providerBoundary(true, "orchestrator") as any
+	const load = vi.fn(async (runId: string) => ({
+		run: { ...input, runId, settingsSnapshot: settings },
+		nodes: [{ ...input.nodes[0], status: "integrated", artifactRefs: [] }],
+	}))
+	provider.runStore = {
+		load,
+		headers: async () =>
+			Array.from({ length: 30 }, (_, i) => ({ runId: "batch" + i, toolCallId: "tool", count: 1 })),
+	}
+	const page = await provider.historyPage("root", "batch29", 12)
+	expect(page.total).toBe(29)
+	expect(page.nodes).toHaveLength(12)
+	expect(load).toHaveBeenCalledTimes(12)
+	expect(page.nodes[0]).toMatchObject({ previous: true, activity: [] })
 })

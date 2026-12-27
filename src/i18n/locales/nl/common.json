@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Wijzigingen bewaard in {{path}}",
+		"shared": "Worktree niet beschikbaar. Agenten delen de projectmap.",
+		"interrupted": "Agent onderbroken. Controleer de wijzigingen voordat u het opnieuw probeert.",
+		"budget": "Budget van de agent verbruikt.",
+		"storage": "Opslaan mislukt. Controleer schijfruimte en schrijfrechten.",
+		"apply": "{{tasks}} — {{files}} bestanden. Wijzigingen toepassen en klaarzetten voor commit?",
+		"approve": "Toepassen",
+		"preview": "Patch bekijken",
+		"cancel": "Uitvoering annuleren"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Een compleet ontwikkelteam van AI-agenten in je editor."

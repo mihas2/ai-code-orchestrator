@@ -21,7 +21,7 @@ import McpToolRow from "../mcp/McpToolRow"
 import { Markdown } from "./Markdown"
 
 interface McpExecutionProps {
-	executionId: string
+	executionId?: string
 	text?: string
 	serverName?: string
 	toolName?: string
@@ -52,7 +52,7 @@ export const McpExecution = ({
 
 	// State for tracking MCP response status
 	const [status, setStatus] = useState<McpExecutionStatus | null>(null)
-	const [responseText, setResponseText] = useState(text || "")
+	const [responseText, setResponseText] = useState(isArguments ? "" : text || "")
 	const [argumentsText, setArgumentsText] = useState(text || "")
 	const [serverName, setServerName] = useState(initialServerName)
 	const [toolName, setToolName] = useState(initialToolName)
@@ -161,7 +161,7 @@ export const McpExecution = ({
 		[executionId],
 	)
 
-	useEvent("message", onMessage)
+	useEvent("message", executionId ? onMessage : null)
 
 	// Initialize with text if provided and parse command/response sections
 	useEffect(() => {

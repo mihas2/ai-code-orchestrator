@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Zachowano zmiany w {{path}}",
+		"shared": "Worktree jest niedostępne. Agenci współdzielą folder projektu.",
+		"interrupted": "Przerwano pracę agenta. Sprawdź zmiany przed ponowieniem.",
+		"budget": "Wyczerpano budżet agenta.",
+		"storage": "Nie udało się zapisać. Sprawdź miejsce na dysku i uprawnienia.",
+		"apply": "{{tasks}} — liczba plików {{files}}. Zastosować zmiany i dodać do indeksu?",
+		"approve": "Zastosuj",
+		"preview": "Pokaż łatkę",
+		"cancel": "Anuluj wykonanie"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Cały zespół programistów AI w Twoim edytorze."

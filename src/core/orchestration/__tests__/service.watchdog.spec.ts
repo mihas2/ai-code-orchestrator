@@ -71,6 +71,47 @@ function memory() {
 afterEach(() => vi.useRealTimers())
 
 describe("OrchestrationService watchdog", () => {
+	it("keeps the other run's handle and timeout when node IDs match", async () => {
+		vi.useFakeTimers()
+		const stopped: string[] = []
+		const service = new OrchestrationService(
+			{ ...memory().persistence, load: async () => undefined },
+			{
+				start: async ({ run }) => ({
+					taskId: run.runId,
+					cancel: async () => {
+						stopped.push(run.runId)
+					},
+				}),
+			},
+		)
+		for (const runId of ["a", "b"]) {
+			await service.start({ ...input(), runId })
+			await service.dispatch(runId)
+		}
+		await service.cancel("a", "root")
+		expect(stopped).toEqual(["a"])
+		expect(service.getWorkerHandle("b", "node")?.taskId).toBe("b")
+		await vi.advanceTimersByTimeAsync(100)
+		expect(stopped).toEqual(["a", "b"])
+		expect((await service.getSnapshot("b")).nodes[0].error?.code).toBe("timeout")
+	})
+
+	it("counts active time across manual pauses", async () => {
+		vi.useFakeTimers()
+		const store = memory()
+		const cancel = vi.fn(async () => undefined)
+		const handle = { taskId: "task", cancel, pausedMs: 0 }
+		const service = new OrchestrationService(store.persistence, { start: async () => handle })
+		await service.start(input())
+		await service.dispatch("run")
+		handle.pausedMs = 100
+		await vi.advanceTimersByTimeAsync(199)
+		expect(cancel).not.toHaveBeenCalled()
+		await vi.advanceTimersByTimeAsync(1)
+		expect(cancel).toHaveBeenCalledWith("orchestration timeout")
+	})
+
 	it("fails a silent node after timeout and cancels its execution handle", async () => {
 		vi.useFakeTimers()
 		const store = memory()

@@ -999,10 +999,11 @@
 		"inheritPrimary": "Hériter du modèle principal",
 		"save": "Enregistrer les paramètres du rôle",
 		"fields": {
+			"useWorkerWorktrees": "Isoler les agents avec les worktrees Git",
 			"maxParallelWorkers": "Nombre maximal d’agents parallèles",
 			"maxDepth": "Profondeur maximale",
 			"maxReworkAttempts": "Nombre maximal de tentatives de reprise",
-			"timeoutMs": "Délai d’expiration (ms)",
+			"timeoutMs": "Délai maximal d’inactivité de la sous-tâche (ms)",
 			"maxRunTokens": "Nombre maximal de tokens d’exécution",
 			"maxRunCost": "Coût maximal d’exécution",
 			"maxChildTokens": "Nombre maximal de tokens enfants",

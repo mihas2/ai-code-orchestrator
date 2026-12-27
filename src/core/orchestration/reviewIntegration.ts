@@ -12,6 +12,8 @@ import type {
 	OrchestrationSnapshot,
 } from "./types"
 
+import { matchesScope } from "./resultContract"
+
 export interface ReviewPolicyGate {
 	policy: OrchestrationRun["settingsSnapshot"]["reviewPolicy"]
 	findings: readonly ReviewFinding[]
@@ -53,15 +55,10 @@ export async function coordinateIntegration(input: IntegrationCoordinatorInput):
 			conflictRefs,
 			message: "Integration approval is required",
 		}
-	const paths = input.artifacts.map((a) => a.path).filter(Boolean)
+	const paths = input.artifacts.flatMap((a) => a.changedFiles ?? [a.path]).filter(Boolean)
 	const writeScopes = input.node.inputContract?.fileScopes?.write ?? input.node.inputContract?.fileScopes?.include
 	const outOfScope = writeScopes
-		? paths.filter(
-				(artifactPath) =>
-					!writeScopes.some(
-						(scope) => scope === artifactPath || artifactPath.startsWith(`${scope.replace(/\/$/, "")}/`),
-					),
-			)
+		? paths.filter((artifactPath) => !writeScopes.some((scope) => matchesScope(artifactPath, scope)))
 		: []
 	if (outOfScope.length)
 		return {
@@ -89,21 +86,21 @@ export async function coordinateIntegration(input: IntegrationCoordinatorInput):
 			message: "Base revision changed; artifacts were preserved",
 		}
 	}
-	const checked = await input.adapter.check(input)
-	if (!checked.safe || checked.conflicts.length)
-		return {
-			nodeId: input.node.nodeId,
-			status: "blocked",
-			artifactRefs: input.artifacts.map((a) => a.ref),
-			conflictRefs: checked.conflicts,
-			message: checked.conflicts.some((conflict) => conflict.startsWith("parent_child:"))
-				? `Conflicting artifacts detected: ${checked.conflicts
-						.filter((conflict) => conflict.startsWith("parent_child:"))
-						.map((conflict) => conflict.slice("parent_child:".length))
-						.join(", ")}`
-				: "Integration adapter reported a conflict; artifacts were preserved",
-		}
 	try {
+		const checked = await input.adapter.check(input)
+		if (!checked.safe || checked.conflicts.length)
+			return {
+				nodeId: input.node.nodeId,
+				status: "blocked",
+				artifactRefs: input.artifacts.map((a) => a.ref),
+				conflictRefs: checked.conflicts,
+				message: checked.conflicts.some((conflict) => conflict.startsWith("parent_child:"))
+					? `Conflicting artifacts detected: ${checked.conflicts
+							.filter((conflict) => conflict.startsWith("parent_child:"))
+							.map((conflict) => conflict.slice("parent_child:".length))
+							.join(", ")}`
+					: "Integration adapter reported a conflict; artifacts were preserved",
+			}
 		return {
 			nodeId: input.node.nodeId,
 			status: "integrated",

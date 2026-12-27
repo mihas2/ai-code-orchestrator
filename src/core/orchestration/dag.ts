@@ -39,6 +39,7 @@ export function validateDag(nodes: readonly PlanNodeInput[]): DagIssue[] {
 						? segments.every((segment, index) => segment === owner.segments[index])
 						: owner.segments.every((segment, index) => segment === segments[index])
 				if (
+					owner.node !== n &&
 					overlaps &&
 					!owner.node.inputContract.fileScopes.allowOverlapWith?.includes(n.nodeId) &&
 					!n.inputContract.fileScopes.allowOverlapWith?.includes(owner.node.nodeId)

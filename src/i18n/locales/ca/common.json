@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Canvis desats a {{path}}",
+		"shared": "Worktree no disponible. Els agents comparteixen la carpeta del projecte.",
+		"interrupted": "Agent interromput. Revisa els canvis abans de tornar-ho a provar.",
+		"budget": "Pressupost de l’agent exhaurit.",
+		"storage": "No s’ha pogut desar. Comprova l’espai i els permisos d’escriptura.",
+		"apply": "{{tasks}} — {{files}} fitxers. Vols aplicar els canvis i afegir-los a l’índex?",
+		"approve": "Aplica",
+		"preview": "Mostra el pedaç",
+		"cancel": "Cancel·la l’execució"
+	},
 	"input": {
 		"task_prompt": "Què vols que faci AI Code Orchestrator?",
 		"task_placeholder": "Escriu la teva tasca aquí"

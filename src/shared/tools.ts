@@ -95,6 +95,13 @@ export type ToolParamName = (typeof toolParamNames)[number]
  * Type map defining the native (typed) argument structure for each tool.
  * Tools not listed here will fall back to `any` for backward compatibility.
  */
+export interface Delegation {
+	mode: string
+	message: string
+	todos?: string
+	write?: string[]
+}
+
 export type NativeToolArgs = {
 	access_mcp_resource: { server_name: string; uri: string }
 	read_file: import("@ai-code-orchestrator/types").ReadFileToolParams
@@ -108,7 +115,7 @@ export type NativeToolArgs = {
 	edit_file: { file_path: string; old_string: string; new_string: string; expected_replacements?: number }
 	apply_patch: { patch: string }
 	list_files: { path: string; recursive?: boolean }
-	new_task: { mode: string; message: string; todos?: string }
+	new_task: Delegation & { parallel?: Delegation[] }
 	ask_followup_question: {
 		question: string
 		follow_up: Array<{ text: string; mode?: string }>

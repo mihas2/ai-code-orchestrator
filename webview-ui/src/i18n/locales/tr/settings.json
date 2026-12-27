@@ -999,10 +999,11 @@
 		"inheritPrimary": "Birincil modeli devral",
 		"save": "Rol ayarlarını kaydet",
 		"fields": {
+			"useWorkerWorktrees": "Ajanları Git worktree ile ayır",
 			"maxParallelWorkers": "Maksimum paralel çalışan",
 			"maxDepth": "Maksimum derinlik",
 			"maxReworkAttempts": "Maksimum yeniden çalışma denemesi",
-			"timeoutMs": "Zaman aşımı (ms)",
+			"timeoutMs": "Alt görev boşta kalma zaman aşımı (ms)",
 			"maxRunTokens": "Maksimum çalıştırma tokenı",
 			"maxRunCost": "Maksimum çalıştırma maliyeti",
 			"maxChildTokens": "Maksimum alt görev tokenı",

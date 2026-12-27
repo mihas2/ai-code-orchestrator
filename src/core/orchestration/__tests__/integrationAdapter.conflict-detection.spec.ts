@@ -32,6 +32,8 @@ async function patch(cwd: string, name: string, files: string[]): Promise<Artifa
 	for (const file of files) await fs.writeFile(path.join(cwd, file), `changed ${file}\n`)
 	const contents = await git(cwd, "diff")
 	for (const file of files) await fs.writeFile(path.join(cwd, file), `export const value = "${file}"\n`)
+	// Rewriting identical bytes changes stat data. Refresh the fixture index before git apply --index.
+	await git(cwd, "update-index", "--refresh")
 	await fs.writeFile(path.join(cwd, name), `${contents}\n`)
 	return { ref: name, path: files[0] ?? "", preserved: true }
 }
@@ -68,7 +70,7 @@ describe("GitIntegrationAdapter conflict detection", () => {
 		const parent = await patch(cwd, "parent.patch", ["fileA.ts"])
 		const child = await patch(cwd, "child.patch", ["fileB.ts"])
 		const result = await integrate(cwd, [parent], [child])
-		expect(result.status).toBe("integrated")
+		expect(result.status, result.message).toBe("integrated")
 		expect(result.artifactRefs).toEqual(["child.patch"])
 	})
 
@@ -96,7 +98,7 @@ describe("GitIntegrationAdapter conflict detection", () => {
 		await fs.writeFile(path.join(cwd, "parent.patch"), "")
 		const child = await patch(cwd, "child.patch", ["fileB.ts"])
 		const result = await integrate(cwd, [{ ref: "parent.patch", path: "", preserved: true }], [child])
-		expect(result.status).toBe("integrated")
+		expect(result.status, result.message).toBe("integrated")
 	})
 
 	it("succeeds without applying an empty child patch", async () => {

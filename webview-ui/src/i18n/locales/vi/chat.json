@@ -1,4 +1,44 @@
 {
+	"workers": {
+		"pauseWorker": "Tạm dừng",
+		"resumeWorker": "Tiếp tục",
+		"pausing": "Đang tạm dừng",
+		"onPause": "Đã tạm dừng",
+		"compressQueued": "Ngữ cảnh sẽ được nén khi thao tác hiện tại kết thúc.",
+		"model": "Mô hình",
+		"profile": "Hồ sơ",
+		"paused": "Đã tạm dừng tác vụ con",
+		"restart": "Tác vụ con mới",
+		"restartHint": "Bạn có thể thêm hướng dẫn cho cả hai lựa chọn. Tác vụ con mới bắt đầu cùng công việc với ngữ cảnh mới và giữ lại các thay đổi trong tệp.",
+		"title": "Tác vụ con",
+		"running": "Đang chạy {{running}}/{{limit}}",
+		"done": "Đã xong {{done}}/{{total}}",
+		"waiting": "Chờ phản hồi {{waiting}}",
+		"stop": "Dừng",
+		"stopAll": "Dừng tất cả",
+		"reply": "Trả lời",
+		"proceed": "Tiếp tục",
+		"outside": "Tệp nằm ngoài không gian làm việc",
+		"draft": "Nhắn cho bộ điều phối sau khi các tác vụ này kết thúc…",
+		"history": "Tác vụ con trước đây",
+		"protected": "Tệp được bảo vệ",
+		"approvePlan": "Phê duyệt kế hoạch",
+		"status": {
+			"partial": "Xong một phần",
+			"planned": "Đang chờ",
+			"blocked": "Bị chặn",
+			"starting": "Đang khởi động",
+			"running": "Đang chạy",
+			"waiting": "Cần phản hồi",
+			"awaiting_review": "Đang xem xét",
+			"needs_rework": "Cần chỉnh sửa",
+			"ready_to_integrate": "Sẵn sàng áp dụng",
+			"integrated": "Đã xong",
+			"failed": "Thất bại",
+			"canceled": "Đã dừng",
+			"completed": "Đã hoàn thành"
+		}
+	},
 	"greeting": "Chào mừng đến với AI Code Orchestrator",
 	"task": {
 		"title": "Nhiệm vụ",
@@ -331,9 +371,9 @@
 		"support": "Hãy ủng hộ AI Code Orchestrator bằng cách gắn sao cho chúng tôi trên <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} giúp làm việc với các vai trò dễ đoán hơn và các thao tác hằng ngày đáng tin cậy hơn.",
-			"continuity": "Dừng, Nén ngữ cảnh và liên kết tới tác vụ con giờ hoạt động đúng như mong đợi, và các lỗi gọi công cụ được hiển thị rõ ràng thay vì âm thầm thất bại.",
-			"alternatives": "Mỗi vai trò giữ hồ sơ và mô hình riêng, độc lập với cuộc trò chuyện.",
+			"intro": "Trong phiên bản {{version}}, các tác nhân có thể thực hiện song song các nhiệm vụ độc lập.",
+			"continuity": "Mở thẻ của tác nhân trong cuộc trò chuyện chính để xem tiến độ, trả lời câu hỏi hoặc dừng tác nhân đó.",
+			"alternatives": "Để mỗi tác nhân có một bản sao làm việc riêng, hãy bật Git worktree trong Cài đặt → Chế độ.",
 			"signoff": "Chúc bạn lập trình vui vẻ!"
 		},
 		"release": {

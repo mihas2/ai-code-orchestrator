@@ -999,10 +999,11 @@
 		"inheritPrimary": "Eredita il modello principale",
 		"save": "Salva le impostazioni dei ruoli",
 		"fields": {
+			"useWorkerWorktrees": "Isola gli agenti con i worktree Git",
 			"maxParallelWorkers": "Numero massimo di worker paralleli",
 			"maxDepth": "Profondità massima",
 			"maxReworkAttempts": "Tentativi massimi di rielaborazione",
-			"timeoutMs": "Timeout (ms)",
+			"timeoutMs": "Tempo massimo di inattività della sottoattività (ms)",
 			"maxRunTokens": "Token massimi dell'esecuzione",
 			"maxRunCost": "Costo massimo dell'esecuzione",
 			"maxChildTokens": "Token massimi delle attività secondarie",

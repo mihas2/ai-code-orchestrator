@@ -1,5 +1,6 @@
 import axios from "axios"
 
+import { getOpenRouterModels } from "../openrouter"
 import { getOllamaModels, parseOllamaModel } from "../ollama"
 import ollamaModelsData from "./fixtures/ollama-model-details.json"
 
@@ -399,4 +400,17 @@ describe("Ollama Fetcher", () => {
 			expect(result[modelName]).toBeDefined()
 		})
 	})
+})
+
+it("keeps valid tags despite a bad tag and a failed Ollama show", async () => {
+	const valid = ollamaModelsData["qwen3-2to16:latest"]
+	const tag = { name: "good", model: "good", details: valid.details }
+	mockedAxios.get.mockResolvedValueOnce({ data: { models: [null, { ...tag, name: "failed" }, tag] } })
+	mockedAxios.post.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ data: valid })
+	expect(Object.keys(await getOllamaModels())).toEqual(["good"])
+})
+it("skips malformed OpenRouter entries between valid models", async () => {
+	const model = { name: "model", id: "a", context_length: 1000 }
+	mockedAxios.get.mockResolvedValueOnce({ data: { data: [model, null, { id: "invalid" }, { ...model, id: "b" }] } })
+	expect(Object.keys(await getOpenRouterModels())).toEqual(["a", "b"])
 })

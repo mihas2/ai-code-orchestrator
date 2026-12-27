@@ -13,7 +13,6 @@ describe("presentAssistantMessage - empty tool arguments", () => {
 	let mockTask: any
 
 	beforeEach(() => {
-		NativeToolCallParser.clearAllStreamingToolCalls()
 		mockTask = {
 			taskId: "test-task-id",
 			instanceId: "test-instance",

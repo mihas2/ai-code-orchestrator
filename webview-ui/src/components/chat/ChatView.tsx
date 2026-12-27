@@ -36,6 +36,7 @@ import ChatRow from "./ChatRow"
 import WarningRow from "./WarningRow"
 import { ChatTextArea } from "./ChatTextArea"
 import TaskHeader from "./TaskHeader"
+import WorkerPanel from "./WorkerPanel"
 import ProfileViolationWarning from "./ProfileViolationWarning"
 import { CheckpointWarning } from "./CheckpointWarning"
 import { QueuedMessages } from "./QueuedMessages"
@@ -70,6 +71,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 
 	const {
 		clineMessages: messages,
+		workerOverview,
 		currentTaskId,
 		currentTaskInstanceId,
 		currentTaskItem,
@@ -105,6 +107,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// task, then the extension is in a bad state and needs to be debugged (see
 	// Cline.abort).
 	const task = useMemo(() => messages.at(0), [messages])
+	const workers = workerOverview?.rootTaskId === currentTaskId ? workerOverview : null
+	const runningGroup = workers && !["completed", "failed", "canceled"].includes(workers.status) ? workers : null
 
 	const latestTodos = useMemo(() => {
 		// First check if we have initial todos from the state (for new subtasks)
@@ -309,6 +313,17 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						) {
 							break
 						}
+					}
+					// An approved tool can remain the last parent message for the entire worker batch.
+					// Treat messageUpdated and restored history as a resolved ask, not a new prompt.
+					if (lastMessage.ask === "tool" && lastMessage.isAnswered) {
+						setClineAsk(undefined)
+						setSendingDisabled(true)
+						setEnableButtons(false)
+						setPrimaryButtonText(undefined)
+						setSecondaryButtonText(undefined)
+						setRunCommandAndAllowButtonText(undefined)
+						return
 					}
 					// Reset user response flag when a new ask arrives to allow auto-approval
 					userRespondedRef.current = false
@@ -780,6 +795,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				// - Queue has items (preserve message order during drain)
 				// - Command is running (command_output) - user's message should be queued for AI, not sent to terminal
 				if (
+					runningGroup ||
 					sendingDisabled ||
 					isStreaming ||
 					messageQueue.length > 0 ||
@@ -848,6 +864,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		},
 		[
 			handleChatReset,
+			runningGroup,
 			markFollowUpAsAnswered,
 			sendingDisabled,
 			isStreaming,
@@ -2011,6 +2028,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						todos={latestTodos}
 					/>
 
+					{workers && <WorkerPanel key={workers.runId} overview={workers} />}
+
 					{checkpointWarning && (
 						<div className="px-3">
 							<CheckpointWarning warning={checkpointWarning} />
@@ -2196,7 +2215,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				setInputValue={setInputValue}
 				sendingDisabled={sendingDisabled || isProfileDisabled}
 				selectApiConfigDisabled={sendingDisabled && clineAsk !== "api_req_failed"}
-				placeholderText={placeholderText}
+				placeholderText={runningGroup ? t("chat:workers.draft") : placeholderText}
 				selectedImages={selectedImages}
 				setSelectedImages={setSelectedImages}
 				onSend={() => handleSendMessage(inputValue, selectedImages)}
@@ -2210,8 +2229,16 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				mode={mode}
 				setMode={setMode}
 				modeShortcutText={modeShortcutText}
-				isStreaming={isStreaming}
-				onStop={handleStopTask}
+				isStreaming={!!runningGroup || isStreaming}
+				onStop={
+					runningGroup
+						? () =>
+								vscode.postMessage({
+									type: "orchestrationCancel",
+									orchestrationRunId: runningGroup.runId,
+								})
+						: handleStopTask
+				}
 				onEnqueueMessage={handleEnqueueCurrentMessage}
 			/>
 

@@ -13,8 +13,6 @@ import {
 
 import type { ApiHandlerOptions } from "../../shared/api"
 
-import { NativeToolCallParser } from "../../core/assistant-message/NativeToolCallParser"
-
 import { convertToOpenAiMessages } from "../transform/openai-format"
 import { ApiStream } from "../transform/stream"
 
@@ -246,6 +244,7 @@ export class QwenCodeHandler extends BaseProvider implements SingleCompletionHan
 
 		let fullContent = ""
 
+		const toolCallIds = new Set<string>()
 		for await (const apiChunk of stream) {
 			const delta = apiChunk.choices[0]?.delta ?? {}
 			const finishReason = apiChunk.choices[0]?.finish_reason
@@ -298,6 +297,7 @@ export class QwenCodeHandler extends BaseProvider implements SingleCompletionHan
 			// Handle tool calls in stream - emit partial chunks for NativeToolCallParser
 			if (delta.tool_calls) {
 				for (const toolCall of delta.tool_calls) {
+					if (toolCall.id) toolCallIds.add(toolCall.id)
 					yield {
 						type: "tool_call_partial",
 						index: toolCall.index,
@@ -309,11 +309,9 @@ export class QwenCodeHandler extends BaseProvider implements SingleCompletionHan
 			}
 
 			// Process finish_reason to emit tool_call_end events
-			if (finishReason) {
-				const endEvents = NativeToolCallParser.processFinishReason(finishReason)
-				for (const event of endEvents) {
-					yield event
-				}
+			if (finishReason === "tool_calls") {
+				for (const id of toolCallIds) yield { type: "tool_call_end", id }
+				toolCallIds.clear()
 			}
 
 			if (apiChunk.usage) {

@@ -999,10 +999,11 @@
 		"inheritPrimary": "繼承主要模型",
 		"save": "儲存角色設定",
 		"fields": {
+			"useWorkerWorktrees": "使用 Git worktree 隔離工作代理",
 			"maxParallelWorkers": "最大平行工作器數",
 			"maxDepth": "最大深度",
 			"maxReworkAttempts": "最大重做次數",
-			"timeoutMs": "逾時（毫秒）",
+			"timeoutMs": "子任務閒置逾時（毫秒）",
 			"maxRunTokens": "單次執行最大 Token 數",
 			"maxRunCost": "單次執行最大成本",
 			"maxChildTokens": "子工作最大 Token 數",

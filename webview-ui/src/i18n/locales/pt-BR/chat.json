@@ -1,4 +1,44 @@
 {
+	"workers": {
+		"pauseWorker": "Pausar",
+		"resumeWorker": "Retomar",
+		"pausing": "Pausando",
+		"onPause": "Em pausa",
+		"compressQueued": "O contexto será compactado quando a operação atual terminar.",
+		"model": "Modelo",
+		"profile": "Perfil",
+		"paused": "Subtarefa pausada",
+		"restart": "Nova subtarefa",
+		"restartHint": "Você pode adicionar instruções em ambos os casos. Uma nova subtarefa inicia a mesma atividade com um novo contexto e mantém as alterações nos arquivos.",
+		"title": "Subtarefas",
+		"running": "Em execução {{running}}/{{limit}}",
+		"done": "Concluídas {{done}}/{{total}}",
+		"waiting": "Aguardando resposta {{waiting}}",
+		"stop": "Parar",
+		"stopAll": "Parar todas",
+		"reply": "Responder",
+		"proceed": "Continuar",
+		"outside": "Arquivo fora do espaço de trabalho",
+		"draft": "Mensagem para o orquestrador após estas tarefas…",
+		"history": "Subtarefas anteriores",
+		"protected": "Arquivo protegido",
+		"approvePlan": "Aprovar plano",
+		"status": {
+			"partial": "Parcial",
+			"planned": "Na fila",
+			"blocked": "Bloqueada",
+			"starting": "Iniciando",
+			"running": "Em execução",
+			"waiting": "Precisa de resposta",
+			"awaiting_review": "Em revisão",
+			"needs_rework": "Requer ajustes",
+			"ready_to_integrate": "Pronta para aplicar",
+			"integrated": "Concluída",
+			"failed": "Falhou",
+			"canceled": "Interrompida",
+			"completed": "Finalizada"
+		}
+	},
 	"greeting": "Bem-vindo ao AI Code Orchestrator",
 	"task": {
 		"title": "Tarefa",
@@ -331,9 +371,9 @@
 		"support": "Apoie o AI Code Orchestrator nos dando uma estrela no <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} torna o trabalho com papéis mais previsível e os controles do dia a dia mais confiáveis.",
-			"continuity": "Parar, Condensar contexto e os links para subtarefas funcionam como esperado, e problemas com chamadas de ferramentas são mostrados claramente em vez de falharem em silêncio.",
-			"alternatives": "Cada papel mantém seu próprio perfil e modelo, independentemente do chat.",
+			"intro": "Na versão {{version}}, os agentes podem executar tarefas independentes em paralelo.",
+			"continuity": "Abra o cartão de um agente no chat principal para acompanhar o progresso, responder a perguntas ou interromper o agente.",
+			"alternatives": "Para que cada agente tenha sua própria cópia de trabalho, ative os worktrees do Git em Configurações → Modos.",
 			"signoff": "Bom desenvolvimento!"
 		},
 		"release": {

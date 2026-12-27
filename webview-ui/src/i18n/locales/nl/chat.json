@@ -1,4 +1,44 @@
 {
+	"workers": {
+		"pauseWorker": "Pauzeren",
+		"resumeWorker": "Hervatten",
+		"pausing": "Wordt gepauzeerd",
+		"onPause": "Gepauzeerd",
+		"compressQueued": "De context wordt gecomprimeerd zodra de huidige bewerking is voltooid.",
+		"model": "Model",
+		"profile": "Profiel",
+		"paused": "Deeltaak gepauzeerd",
+		"restart": "Nieuwe deeltaak",
+		"restartHint": "Je kunt bij beide opties instructies toevoegen. Een nieuwe deeltaak begint met dezelfde opdracht en een nieuwe context. Bestandswijzigingen blijven behouden.",
+		"title": "Deeltaken",
+		"running": "Actief {{running}}/{{limit}}",
+		"done": "Klaar {{done}}/{{total}}",
+		"waiting": "Wachten op antwoord {{waiting}}",
+		"stop": "Stoppen",
+		"stopAll": "Alles stoppen",
+		"reply": "Antwoorden",
+		"proceed": "Doorgaan",
+		"outside": "Bestand buiten de werkruimte",
+		"draft": "Bericht voor de orkestrator na deze taken…",
+		"history": "Eerdere deeltaken",
+		"protected": "Beveiligd bestand",
+		"approvePlan": "Plan goedkeuren",
+		"status": {
+			"partial": "Gedeeltelijk",
+			"planned": "In de wachtrij",
+			"blocked": "Geblokkeerd",
+			"starting": "Wordt gestart",
+			"running": "Actief",
+			"waiting": "Invoer nodig",
+			"awaiting_review": "In beoordeling",
+			"needs_rework": "Aanpassing nodig",
+			"ready_to_integrate": "Klaar om toe te passen",
+			"integrated": "Klaar",
+			"failed": "Mislukt",
+			"canceled": "Gestopt",
+			"completed": "Voltooid"
+		}
+	},
 	"greeting": "Welkom bij AI Code Orchestrator",
 	"task": {
 		"title": "Taak",
@@ -304,9 +344,9 @@
 		"support": "Steun AI Code Orchestrator door ons een ster te geven op <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} maakt werken met rollen voorspelbaarder en de dagelijkse bediening betrouwbaarder.",
-			"continuity": "Stoppen, Context comprimeren en links naar subtaken werken zoals verwacht, en problemen met toolaanroepen worden duidelijk getoond in plaats van stil te mislukken.",
-			"alternatives": "Elke rol houdt zijn eigen profiel en model, los van de chat.",
+			"intro": "Vanaf versie {{version}} kunnen agents onafhankelijke taken tegelijk uitvoeren.",
+			"continuity": "Open de kaart van een agent in de hoofdchat om de voortgang te bekijken, vragen te beantwoorden of de agent te stoppen.",
+			"alternatives": "Wil je elke agent een eigen werkkopie geven? Schakel dan Git-worktrees in onder Instellingen → Modi.",
 			"signoff": "Veel plezier met coderen!"
 		},
 		"release": {

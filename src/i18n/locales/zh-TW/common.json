@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "已將變更保留在 {{path}}",
+		"shared": "無法使用 Worktree，代理將共用專案資料夾。",
+		"interrupted": "代理已中斷。請在重試前檢查變更。",
+		"budget": "代理預算已用完。",
+		"storage": "儲存失敗。請檢查磁碟空間和寫入權限。",
+		"apply": "{{tasks}} 共 {{files}} 個檔案。要套用並暫存變更嗎？",
+		"approve": "套用",
+		"preview": "檢視修補檔",
+		"cancel": "取消執行"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "您編輯器中的完整 AI 開發團隊。"

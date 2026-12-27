@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import {
+	batchReport,
 	extractPlannerJson,
 	isReviewOnlyGoal,
 	parseAndValidatePlan,
@@ -25,7 +26,57 @@ const plan = (
 ) => JSON.stringify({ version: 1, nodes })
 
 describe("planner adapter", () => {
+	it("never merges sequential assignments with identical roles and scopes", () => {
+		const phase = { ...JSON.parse(plan()).nodes[0], fileScopes: { include: ["src"], exclude: [] } }
+		const nodes = parseAndValidatePlan(
+			plan([phase, { ...phase, id: "b", dependencies: ["a"], objective: "Verify" }]),
+			limits,
+		)
+		expect(nodes.map((n) => [n.nodeId, n.dependsOn, n.objective])).toEqual([
+			["a", [], "Implement"],
+			["b", ["a"], "Verify"],
+		])
+	})
 	it("parses a valid plan", () => expect(parseAndValidatePlan(plan(), limits)[0].nodeId).toBe("a"))
+	it("normalizes omitted, null and single-pattern exclusions across four nodes", () => {
+		const nodes = [undefined, null, ".git/**", ["vendor/**"]].map((exclude, index) => ({
+			...JSON.parse(plan()).nodes[0],
+			id: "n" + index,
+			fileScopes: { include: ["src"], exclude },
+		}))
+		const scopes = parseAndValidatePlan(plan(nodes), limits).map((node) => node.inputContract.fileScopes)
+		expect(scopes.map((scope) => scope.exclude)).toEqual([[], [], [".git/**"], ["vendor/**"]])
+	})
+	it.each([false, 42, { pattern: "src" }, ["src", null], "../private"])(
+		"rejects malformed or unsafe exclusions %j",
+		(exclude) => {
+			const node = JSON.parse(plan()).nodes[0]
+			node.fileScopes.exclude = exclude
+			expect(() => parseAndValidatePlan(plan([node]), limits)).toThrow(/exclude/)
+		},
+	)
+	it("preserves Git exclusions across independent nodes", () => {
+		const exclude = [".git/**", "**/.git/**", ".git"]
+		const nodes = ["n1", "n2", "n3"].map((id) => ({
+			...JSON.parse(plan()).nodes[0],
+			id,
+			fileScopes: { include: ["src"], write: ["src/" + id], exclude },
+		}))
+		const result = parseAndValidatePlan(plan(nodes), limits)
+		expect(result.map((node) => node.inputContract.fileScopes.exclude)).toEqual([exclude, exclude, exclude])
+	})
+	it.each([
+		["include", ".git/**"],
+		["write", ".git/**"],
+		["write", "src\\.git\\config"],
+		["exclude", "../.git/**"],
+		["exclude", "C:\\.git\\**"],
+		["exclude", ".git/\0"],
+	])("rejects unsafe %s scope %s", (field, path) => {
+		const node = JSON.parse(plan()).nodes[0]
+		node.fileScopes[field] = [path]
+		expect(() => parseAndValidatePlan(plan([node]), limits)).toThrow("unsafe_scope:a:" + field + ":" + path)
+	})
 	it("keeps plans with unknown roles and logs a diagnostic", () => {
 		const logger = vi.fn()
 		const result = parseAndValidatePlan(plan([{ ...JSON.parse(plan()).nodes[0], role: "future-role" }]), {
@@ -130,4 +181,28 @@ describe("planner adapter", () => {
 		).toThrow("unsupported_mode"))
 	it("redacts secrets and bounds context", () =>
 		expect(redactPlannerContext("api_key=secret ".repeat(1000))).not.toContain("secret"))
+})
+
+it("keeps oversized reports structured and prioritizes blockers", () => {
+	const text = batchReport({
+		run: {},
+		nodes: [
+			{
+				nodeId: "n",
+				outputContract: {
+					summary: "s".repeat(2200),
+					risks: ["x".repeat(2400)],
+					nextActions: ["verify"],
+					findings: [{ severity: "blocker", id: "a", message: "broken" }],
+				},
+			},
+		],
+	} as any)
+	const [{ report }] = JSON.parse(text.split("\n").at(-1)!)
+	expect(report).toMatchObject({
+		truncated: true,
+		findings: [{ severity: "blocker", message: "broken" }],
+		nextActions: ["verify"],
+	})
+	expect(JSON.stringify(report).length).toBeLessThanOrEqual(4000)
 })

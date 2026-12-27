@@ -5,9 +5,47 @@ import { customToolRegistry } from "@ai-code-orchestrator/core"
 import { NativeToolCallParser } from "../NativeToolCallParser"
 
 describe("NativeToolCallParser", () => {
+	let parser: NativeToolCallParser
 	beforeEach(() => {
-		NativeToolCallParser.clearAllStreamingToolCalls()
-		NativeToolCallParser.clearRawChunkState()
+		parser = new NativeToolCallParser()
+	})
+
+	it("isolates overlapping responses even when three workers reuse both index and ID", () => {
+		const push = (stream: NativeToolCallParser, args: string, name?: string) => {
+			const events = stream.processRawChunk({ index: 0, id: name ? "same-id" : undefined, name, arguments: args })
+			for (const event of events) {
+				if (event.type === "tool_call_start") stream.startStreamingToolCall(event.id, event.name)
+				if (event.type === "tool_call_delta") stream.processStreamingChunk(event.id, event.delta)
+			}
+		}
+		const finish = (stream: NativeToolCallParser) => {
+			expect(stream.finalizeRawChunks()).toEqual([{ type: "tool_call_end", id: "same-id" }])
+			return stream.finalizeStreamingToolCall("same-id")
+		}
+
+		push(parser, '{"command":"find ', "execute_command")
+		const reader = new NativeToolCallParser()
+		push(reader, '{"path":"internal/', "read_file")
+		const listing = new NativeToolCallParser()
+		push(listing, '{"path":".","recursive":false}', "list_files")
+		expect(finish(listing)).toMatchObject({ name: "list_files", nativeArgs: { path: "." } })
+		push(parser, 'cmd -name *.go"}')
+		expect(finish(parser)).toMatchObject({
+			name: "execute_command",
+			nativeArgs: { command: "find cmd -name *.go" },
+		})
+		push(reader, 'olap/plan.go"}')
+		expect(finish(reader)).toMatchObject({ name: "read_file", nativeArgs: { path: "internal/olap/plan.go" } })
+	})
+
+	it("rejects an incomplete command even when a preview already contains a command", () => {
+		parser.startStreamingToolCall("call", "execute_command")
+		expect(parser.processStreamingChunk("call", '{"command":"find cmd -name *.')).toMatchObject({
+			nativeArgs: { command: "find cmd -name *." },
+		})
+		const result = parser.finalizeStreamingToolCall("call")
+		expect(result).toMatchObject({ partial: false, params: {}, parseError: expect.any(String) })
+		expect(result).not.toHaveProperty("nativeArgs")
 	})
 
 	describe("parseToolCall", () => {
@@ -487,7 +525,6 @@ describe("NativeToolCallParser", () => {
 				name: "read_file",
 				arguments: "",
 			})
-			NativeToolCallParser.clearAllStreamingToolCalls()
 			const second = NativeToolCallParser.parseToolCall({
 				id: "toolu_parallel_b",
 				name: "execute_command",
@@ -550,13 +587,13 @@ describe("NativeToolCallParser", () => {
 		describe("read_file tool", () => {
 			it("should emit a partial ToolUse with nativeArgs.path during streaming", () => {
 				const id = "toolu_streaming_123"
-				NativeToolCallParser.startStreamingToolCall(id, "read_file")
+				parser.startStreamingToolCall(id, "read_file")
 
 				// Simulate streaming chunks
 				const fullArgs = JSON.stringify({ path: "src/test.ts" })
 
 				// Process the complete args as a single chunk for simplicity
-				const result = NativeToolCallParser.processStreamingChunk(id, fullArgs)
+				const result = parser.processStreamingChunk(id, fullArgs)
 
 				expect(result).not.toBeNull()
 				expect(result?.nativeArgs).toBeDefined()
@@ -566,9 +603,9 @@ describe("NativeToolCallParser", () => {
 
 			it("should expose file_path as nativeArgs.path during streaming", () => {
 				const id = "toolu_streaming_file_path_alias"
-				NativeToolCallParser.startStreamingToolCall(id, "read_file")
+				parser.startStreamingToolCall(id, "read_file")
 
-				const result = NativeToolCallParser.processStreamingChunk(
+				const result = parser.processStreamingChunk(
 					id,
 					JSON.stringify({ file_path: "src/core/webview/__tests__/webviewMessageHandler.spec.ts" }),
 				)
@@ -584,9 +621,9 @@ describe("NativeToolCallParser", () => {
 		describe("new_task tool", () => {
 			it("grows params.message when a JSON string is split across chunks", () => {
 				const id = "toolu_new_task_stream"
-				NativeToolCallParser.startStreamingToolCall(id, "new_task")
-				const first = NativeToolCallParser.processStreamingChunk(id, '{"mode":"code","message":"Write a long')
-				const second = NativeToolCallParser.processStreamingChunk(id, ' task brief incrementally"}')
+				parser.startStreamingToolCall(id, "new_task")
+				const first = parser.processStreamingChunk(id, '{"mode":"code","message":"Write a long')
+				const second = parser.processStreamingChunk(id, ' task brief incrementally"}')
 				expect(first?.params.message).toBe("Write a long")
 				expect(second?.params.message).toBe("Write a long task brief incrementally")
 				expect(second?.params.message?.startsWith(first?.params.message ?? "")).toBe(true)
@@ -598,7 +635,7 @@ describe("NativeToolCallParser", () => {
 		it("warns and drops an arguments chunk whose index was never opened", () => {
 			const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
 			try {
-				const events = NativeToolCallParser.processRawChunk({
+				const events = parser.processRawChunk({
 					index: 3,
 					arguments: '{"path":"lost.ts"}',
 				})
@@ -621,10 +658,10 @@ describe("NativeToolCallParser", () => {
 		describe("read_file tool", () => {
 			it("should parse read_file args on finalize", () => {
 				const id = "toolu_finalize_123"
-				NativeToolCallParser.startStreamingToolCall(id, "read_file")
+				parser.startStreamingToolCall(id, "read_file")
 
 				// Add the complete arguments
-				NativeToolCallParser.processStreamingChunk(
+				parser.processStreamingChunk(
 					id,
 					JSON.stringify({
 						path: "finalized.ts",
@@ -634,7 +671,7 @@ describe("NativeToolCallParser", () => {
 					}),
 				)
 
-				const result = NativeToolCallParser.finalizeStreamingToolCall(id)
+				const result = parser.finalizeStreamingToolCall(id)
 
 				expect(result).not.toBeNull()
 				expect(result?.type).toBe("tool_use")

@@ -13,6 +13,12 @@ We release updates regularly, sometimes multiple times a day, so make sure you'r
 
 ---
 
+### Version 1.4
+
+- [1.4.0](v1.4.0.md) (2026-12-27) — Parallel agents, in-chat worker controls and optional Git worktrees
+
+---
+
 ### Version 1.3
 
 - [1.3.5](v1.3.5.md) (2026-11-21) — Mode changes only through subtasks, independent role profiles, reliable Stop and Condense Context

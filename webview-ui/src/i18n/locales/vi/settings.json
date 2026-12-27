@@ -999,10 +999,11 @@
 		"inheritPrimary": "Kế thừa mô hình chính",
 		"save": "Lưu cài đặt vai trò",
 		"fields": {
+			"useWorkerWorktrees": "Tách các tác nhân bằng Git worktree",
 			"maxParallelWorkers": "Số worker song song tối đa",
 			"maxDepth": "Độ sâu tối đa",
 			"maxReworkAttempts": "Số lần làm lại tối đa",
-			"timeoutMs": "Thời gian chờ (ms)",
+			"timeoutMs": "Thời gian chờ khi tác vụ con không hoạt động (ms)",
 			"maxRunTokens": "Số token tối đa mỗi lần chạy",
 			"maxRunCost": "Chi phí tối đa mỗi lần chạy",
 			"maxChildTokens": "Số token tối đa cho tác vụ con",

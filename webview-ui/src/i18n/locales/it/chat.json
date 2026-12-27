@@ -1,4 +1,44 @@
 {
+	"workers": {
+		"pauseWorker": "Pausa",
+		"resumeWorker": "Riprendi",
+		"pausing": "Sospensione in corso",
+		"onPause": "In pausa",
+		"compressQueued": "Il contesto verrà compresso al termine dell’operazione corrente.",
+		"model": "Modello",
+		"profile": "Profilo",
+		"paused": "Sottoattività in pausa",
+		"restart": "Nuova sottoattività",
+		"restartHint": "Puoi aggiungere istruzioni in entrambi i casi. Una nuova sottoattività riparte dallo stesso incarico con un nuovo contesto e mantiene le modifiche ai file.",
+		"title": "Sottoattività",
+		"running": "In corso {{running}}/{{limit}}",
+		"done": "Concluse {{done}}/{{total}}",
+		"waiting": "In attesa di risposta {{waiting}}",
+		"stop": "Ferma",
+		"stopAll": "Ferma tutte",
+		"reply": "Rispondi",
+		"proceed": "Continua",
+		"outside": "File esterno all’area di lavoro",
+		"draft": "Messaggio per l’orchestratore al termine delle attività…",
+		"history": "Sottoattività precedenti",
+		"protected": "File protetto",
+		"approvePlan": "Approva piano",
+		"status": {
+			"partial": "Parziale",
+			"planned": "In coda",
+			"blocked": "Bloccata",
+			"starting": "Avvio",
+			"running": "In corso",
+			"waiting": "Richiede risposta",
+			"awaiting_review": "In revisione",
+			"needs_rework": "Da correggere",
+			"ready_to_integrate": "Pronta da applicare",
+			"integrated": "Conclusa",
+			"failed": "Fallita",
+			"canceled": "Interrotta",
+			"completed": "Completata"
+		}
+	},
 	"greeting": "Benvenuto a AI Code Orchestrator",
 	"task": {
 		"title": "Attività",
@@ -331,9 +371,9 @@
 		"support": "Sostieni AI Code Orchestrator lasciandoci una stella su <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} rende il lavoro con i ruoli più prevedibile e i controlli di tutti i giorni più affidabili.",
-			"continuity": "Interrompi, Condensa contesto e i link alle sottoattività funzionano come previsto, e i problemi con le chiamate agli strumenti vengono mostrati chiaramente invece di fallire in silenzio.",
-			"alternatives": "Ogni ruolo mantiene il proprio profilo e modello, indipendentemente dalla chat.",
+			"intro": "Nella versione {{version}} gli agenti possono svolgere attività indipendenti in parallelo.",
+			"continuity": "Apri la scheda di un agente nella chat principale per seguire i progressi, rispondere alle domande o fermarlo.",
+			"alternatives": "Per assegnare a ogni agente una copia di lavoro separata, attiva i worktree Git in Impostazioni → Modalità.",
 			"signoff": "Buon coding!"
 		},
 		"release": {

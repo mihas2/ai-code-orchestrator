@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Perubahan disimpan di {{path}}",
+		"shared": "Worktree tidak tersedia. Agen berbagi folder proyek.",
+		"interrupted": "Agen terhenti. Periksa perubahan sebelum mencoba lagi.",
+		"budget": "Anggaran agen habis.",
+		"storage": "Gagal menyimpan. Periksa ruang disk dan izin tulis.",
+		"apply": "{{tasks}} — {{files}} berkas. Terapkan dan tambahkan perubahan ke indeks?",
+		"approve": "Terapkan",
+		"preview": "Lihat patch",
+		"cancel": "Batalkan proses"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Tim pengembang AI lengkap di editor kamu."

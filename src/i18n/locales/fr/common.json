@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Modifications conservées dans {{path}}",
+		"shared": "Worktree indisponible. Les agents partagent le dossier du projet.",
+		"interrupted": "Agent interrompu. Vérifiez les modifications avant de réessayer.",
+		"budget": "Budget de l’agent épuisé.",
+		"storage": "Échec de l’enregistrement. Vérifiez l’espace disque et les droits d’écriture.",
+		"apply": "{{tasks}} — {{files}} fichiers. Appliquer et indexer les modifications ?",
+		"approve": "Appliquer",
+		"preview": "Voir le correctif",
+		"cancel": "Annuler l’exécution"
+	},
 	"extension": {
 		"name": "AI Code Orchestrator",
 		"description": "Une équipe complète de développeurs IA dans votre éditeur."

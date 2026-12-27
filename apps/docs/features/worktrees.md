@@ -1,13 +1,25 @@
 # Worktrees
 
-Git worktrees allow you to work on multiple branches of the same repository simultaneously by keeping them in different directories. Each worktree gets its own VS Code window with AI Code Orchestrator, enabling parallel development without branch switching.
+## Worker worktrees
 
-This is particularly powerful for agentic coding workflows where you might want to:
+In [parallel subtasks](boomerang-tasks.md#parallel-subtasks), agents edit the open folder by default. To give each agent a separate temporary working copy, enable **Settings → Roles → Isolate workers with Git worktrees**. The agents stay in the main chat.
 
-- Test different implementation approaches in parallel
-- Review pull requests without disrupting your current work
-- Run multiple tasks on different branches simultaneously
-- Maintain separate environments for development and debugging
+1. Open the root of a Git repository with at least one commit. Install Git if needed.
+2. Stage the local changes that agents should see. Each agent starts from the Git index. Unstaged edits, untracked files and ignored dependencies stay in the original folder.
+3. Start the task. With **Require integration approval** enabled, the **Ready to apply** panel lists changed files. Select **View Diff** in the panel or **View patch** in the VS Code notification.
+4. Select **Approve** in the chat or **Apply** in the notification to apply and stage the changes. With automatic integration, the extension applies eligible patches as they become ready. Review the staged result before committing.
+
+If Git is unavailable, the repository has no commits or the open folder is outside a repository or below its root, the extension displays a warning and uses direct editing. A worktree creation error in an eligible repository stops the affected agent.
+
+Worktrees isolate file edits and share Git metadata. Terminal commands and external tools run with their usual system access.
+
+### Recovery
+
+The extension saves patches under `aico-artifacts` in the repository’s Git directory. These files can contain source code. Keep them while runs are pending. After an interruption, the extension checks the patch against the index and working files. If a worker’s temporary directory is retained, the recovery message shows its path.
+
+## Manual worktrees
+
+Use **Settings → Worktrees** to work on multiple branches in separate VS Code windows. Each branch has its own directory.
 
 > [!NOTE] > **Requirements**
 >

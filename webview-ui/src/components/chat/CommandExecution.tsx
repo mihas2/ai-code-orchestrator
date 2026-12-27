@@ -33,9 +33,11 @@ interface CommandExecutionProps {
 	text?: string
 	icon?: JSX.Element | null
 	title?: JSX.Element | null
+	/** Explicit output for embedded commands, isolated from foreground terminal events. */
+	workerOutput?: string
 }
 
-export const CommandExecution = ({ executionId, text, icon, title }: CommandExecutionProps) => {
+export const CommandExecution = ({ executionId, text, icon, title, workerOutput }: CommandExecutionProps) => {
 	const {
 		terminalShellIntegrationDisabled = false,
 		allowedCommands = [],
@@ -46,7 +48,11 @@ export const CommandExecution = ({ executionId, text, icon, title }: CommandExec
 		currentTaskInstanceId,
 	} = useExtensionState()
 
-	const { command, output: parsedOutput } = useMemo(() => parseCommandAndOutput(text), [text])
+	const worker = workerOutput !== undefined
+	const { command, output: parsedOutput } = useMemo(
+		() => (worker ? { command: text ?? "", output: workerOutput } : parseCommandAndOutput(text)),
+		[text, worker, workerOutput],
+	)
 
 	// If we aren't opening the VSCode terminal for this command then we default
 	// to expanding the command execution output.
@@ -61,8 +67,9 @@ export const CommandExecution = ({ executionId, text, icon, title }: CommandExec
 
 	// Extract command patterns from the actual command that was executed
 	const commandPatterns = useMemo<CommandPattern[]>(() => {
+		if (worker) return []
 		return extractPatternsFromCommandText(command).map((pattern) => ({ pattern }))
-	}, [command])
+	}, [command, worker])
 
 	// Handle pattern changes
 	const handleAllowPatternChange = (pattern: string) => {
@@ -127,7 +134,7 @@ export const CommandExecution = ({ executionId, text, icon, title }: CommandExec
 		[executionId],
 	)
 
-	useEvent("message", onMessage)
+	useEvent("message", worker ? null : onMessage)
 
 	return (
 		<>
@@ -174,7 +181,12 @@ export const CommandExecution = ({ executionId, text, icon, title }: CommandExec
 							</div>
 						)}
 						{output.length > 0 && (
-							<Button variant="ghost" size="icon" onClick={() => setIsExpanded(!isExpanded)}>
+							<Button
+								variant="ghost"
+								size="icon"
+								aria-expanded={isExpanded}
+								aria-label={t("chat:commandOutput")}
+								onClick={() => setIsExpanded(!isExpanded)}>
 								<ChevronDown
 									className={cn(
 										"size-4 transition-transform duration-300",
@@ -192,7 +204,7 @@ export const CommandExecution = ({ executionId, text, icon, title }: CommandExec
 					<CodeBlock source={command} language="shell" />
 					<OutputContainer isExpanded={isExpanded} output={output} />
 				</div>
-				{command && command.trim() && (
+				{!worker && command && command.trim() && (
 					<CommandPatternSelector
 						patterns={commandPatterns}
 						allowedCommands={allowedCommands}

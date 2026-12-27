@@ -999,10 +999,11 @@
 		"inheritPrimary": "Herdar modelo principal",
 		"save": "Salvar configurações das funções",
 		"fields": {
+			"useWorkerWorktrees": "Isolar agentes com worktrees do Git",
 			"maxParallelWorkers": "Máximo de workers paralelos",
 			"maxDepth": "Profundidade máxima",
 			"maxReworkAttempts": "Máximo de tentativas de retrabalho",
-			"timeoutMs": "Tempo limite (ms)",
+			"timeoutMs": "Tempo limite de inatividade da subtarefa (ms)",
 			"maxRunTokens": "Máximo de tokens por execução",
 			"maxRunCost": "Custo máximo por execução",
 			"maxChildTokens": "Máximo de tokens por tarefa filha",

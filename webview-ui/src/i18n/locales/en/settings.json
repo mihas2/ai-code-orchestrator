@@ -53,10 +53,11 @@
 		"inheritPrimary": "Inherit primary model",
 		"save": "Save role settings",
 		"fields": {
+			"useWorkerWorktrees": "Isolate workers with Git worktrees",
 			"maxParallelWorkers": "Max parallel workers",
 			"maxDepth": "Max depth",
 			"maxReworkAttempts": "Max rework attempts",
-			"timeoutMs": "Timeout (ms)",
+			"timeoutMs": "Worker inactivity timeout (ms)",
 			"maxRunTokens": "Max run tokens",
 			"maxRunCost": "Max run cost",
 			"maxChildTokens": "Max child tokens",

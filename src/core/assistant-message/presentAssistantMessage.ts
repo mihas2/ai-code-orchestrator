@@ -332,6 +332,11 @@ async function presentAssistantMessageCore(cline: Task): Promise<void> {
 						pushToolResult(formatResponse.toolError(errorString))
 					}
 
+					if (cline.workerPermissions && !cline.workerPermissions.allowWorkerMcp) {
+						if (!mcpBlock.partial)
+							pushToolResult(formatResponse.toolError("MCP is disabled for this worker"))
+						break
+					}
 					if (!mcpBlock.partial) {
 						cline.recordToolUsage("use_mcp_tool")
 					}
@@ -770,6 +775,19 @@ async function presentAssistantMessageCore(cline: Task): Promise<void> {
 						pushToolResult(formatResponse.toolError(errorString))
 					}
 
+					const permissions = cline.workerPermissions
+					if (
+						permissions &&
+						(block.name === "new_task" ||
+							block.name === "switch_mode" ||
+							(block.name === "execute_command" && !permissions.allowWorkerCommands) ||
+							((block.name === "use_mcp_tool" || block.name === "access_mcp_resource") &&
+								!permissions.allowWorkerMcp))
+					) {
+						if (!block.partial)
+							pushToolResult(formatResponse.toolError(`${block.name} is disabled for this worker`))
+						break
+					}
 					if (!block.partial) {
 						// Check if this is a custom tool - if so, record as "custom_tool" (like MCP tools)
 						const isCustomTool = stateExperiments?.customTools && customToolRegistry.has(block.name)
@@ -832,6 +850,10 @@ async function presentAssistantMessageCore(cline: Task): Promise<void> {
 
 					// Check for identical consecutive tool calls.
 					if (!block.partial) {
+						if (cline.workerPermissions) {
+							await cline.waitForWorkerResume()
+							if (cline.abort) break
+						}
 						// Use the detector to check for repetition, passing the ToolUse
 						// block directly.
 						const repetitionCheck = cline.toolRepetitionDetector.check(block)

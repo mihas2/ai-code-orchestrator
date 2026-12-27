@@ -1,3 +1,4 @@
+import { assertWorkerWrite } from "../orchestration/resultContract"
 import fs from "fs/promises"
 import path from "path"
 
@@ -64,6 +65,7 @@ export class EditTool extends BaseTool<"edit"> {
 				return
 			}
 
+			assertWorkerWrite(task, relPath)
 			const accessAllowed = task.aicoIgnoreController?.validateAccess(relPath)
 
 			if (!accessAllowed) {
@@ -174,7 +176,7 @@ export class EditTool extends BaseTool<"edit"> {
 
 			const sanitizedDiff = sanitizeUnifiedDiff(diff)
 			const diffStats = computeDiffStats(sanitizedDiff) || undefined
-			const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath)
+			const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath, task.workerPermissions?.worktreeRoot)
 
 			const sharedMessageProps: ClineSayTool = {
 				tool: "appliedDiff",
@@ -198,6 +200,7 @@ export class EditTool extends BaseTool<"edit"> {
 			}
 
 			const didApprove = await askApproval("tool", completeMessage, undefined, isWriteProtected)
+			if (didApprove) assertWorkerWrite(task, relPath)
 
 			if (!didApprove) {
 				// Revert changes if diff view was shown
@@ -253,7 +256,7 @@ export class EditTool extends BaseTool<"edit"> {
 
 		// relPath is guaranteed non-null after hasPathStabilized
 		const absolutePath = path.resolve(task.cwd, relPath!)
-		const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath)
+		const isOutsideWorkspace = isPathOutsideWorkspace(absolutePath, task.workerPermissions?.worktreeRoot)
 
 		const sharedMessageProps: ClineSayTool = {
 			tool: "appliedDiff",

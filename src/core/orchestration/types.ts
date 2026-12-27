@@ -113,6 +113,8 @@ export interface OrchestrationNode {
 	nodeId: string
 	runId: string
 	taskId?: string
+	profileName?: string
+	workspaceMode?: "shared" | "isolated"
 	role: string
 	mode: string
 	title: string
@@ -135,6 +137,8 @@ export interface OrchestrationNode {
 	error?: ErrorRecord
 }
 export interface OrchestrationRun {
+	/** Native tool invocation awaiting these workers, absent on legacy plans. */
+	toolCallId?: string
 	schemaVersion: 1
 	runId: string
 	rootTaskId: string
@@ -174,6 +178,8 @@ export interface OrchestrationEvent {
 	payload: Readonly<Record<string, unknown>>
 }
 export interface OrchestrationSnapshot {
+	/** Compare-and-swap token. Multiple saves may share one event sequence. */
+	storageRevision?: string
 	run: OrchestrationRun
 	nodes: OrchestrationNode[]
 	events: OrchestrationEvent[]
@@ -198,6 +204,7 @@ export interface PlanNodeInput {
 	maxAttempts?: number
 }
 export interface StartOrchestrationInput {
+	toolCallId?: string
 	runId: string
 	rootTaskId: string
 	goal: string
@@ -208,6 +215,8 @@ export interface StartOrchestrationInput {
 	now?: number
 }
 export interface ChildEvent {
+	attempt?: number
+	artifacts?: ArtifactDescriptor[]
 	runId: string
 	nodeId: string
 	idempotencyKey: string
@@ -219,9 +228,12 @@ export interface ChildEvent {
 	stderr?: string
 }
 export interface ExecutionHandle {
+	readonly pausedMs?: number
+	/** Time without progress, excluding pauses and blocking user prompts. */
+	readonly idleMs?: number
 	taskId: string
 	cancel(reason?: string): Promise<void>
-	dispose?(): Promise<void>
+	dispose?(recorded?: boolean): Promise<void>
 	workspacePath?: string
 }
 export interface RouteCapabilityValidator {
@@ -233,6 +245,7 @@ export interface RouteCapabilityValidator {
 }
 export interface OrchestrationExecutor {
 	readonly maxParallel?: number
+	writeScopes?(node: OrchestrationNode): string[]
 	start(input: { run: OrchestrationRun; node: OrchestrationNode; idempotencyKey: string }): Promise<ExecutionHandle>
 	recover?(run: OrchestrationRun, node: OrchestrationNode): Promise<ExecutionHandle | undefined>
 	review?(input: {
@@ -244,6 +257,9 @@ export interface OrchestrationExecutor {
 	}): Promise<ReviewFinding[]>
 }
 export interface ArtifactDescriptor {
+	resultTree?: string
+	baseTree?: string
+	changedFiles?: string[]
 	ref: string
 	path: string
 	baseHash?: string
@@ -256,6 +272,7 @@ export interface ArtifactDescriptor {
 }
 export type ReviewSeverity = "blocker" | "major" | "minor" | "note"
 export interface FindingProvenance {
+	source?: "worker" | "reviewer"
 	artifactRefs: string[]
 	conflictRefs: string[]
 	reviewer?: string
@@ -318,6 +335,7 @@ export interface ReviewAdapter {
 	}): Promise<ReviewResult>
 }
 export interface IntegrationAdapter {
+	forget?(runId: string): void
 	check(input: {
 		run: Readonly<OrchestrationRun>
 		node: Readonly<OrchestrationNode>
@@ -325,7 +343,7 @@ export interface IntegrationAdapter {
 		parentArtifacts?: readonly ArtifactDescriptor[]
 		parentNodeId?: string
 		childNodeId?: string
-	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string }>
+	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string; alreadyApplied?: boolean }>
 	integrate(input: {
 		run: Readonly<OrchestrationRun>
 		node: Readonly<OrchestrationNode>

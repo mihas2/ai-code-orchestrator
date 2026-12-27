@@ -1,4 +1,15 @@
 {
+	"workerSafety": {
+		"retained": "Alterações mantidas em {{path}}",
+		"shared": "Worktree indisponível. Os agentes compartilham a pasta do projeto.",
+		"interrupted": "Agente interrompido. Confira as alterações antes de tentar novamente.",
+		"budget": "Orçamento do agente esgotado.",
+		"storage": "Falha ao salvar. Verifique o espaço e as permissões de gravação.",
+		"apply": "{{tasks}} — {{files}} arquivos. Aplicar alterações e adicioná-las ao índice?",
+		"approve": "Aplicar",
+		"preview": "Ver patch",
+		"cancel": "Cancelar execução"
+	},
 	"input": {
 		"task_prompt": "O que você quer que o AI Code Orchestrator faça?",
 		"task_placeholder": "Digite sua tarefa aqui"
