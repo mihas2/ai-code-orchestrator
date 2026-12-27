@@ -154,6 +154,7 @@ The most successful AI Code Orchestrator users tend to embrace the following ide
 ### Release Notes
 
 - [All release notes](update-notes/README.md)
+- [1.4.0](update-notes/v1.4.0.md)
 - [1.3.5](update-notes/v1.3.5.md)
 - [1.3.2](update-notes/v1.3.2.md)
 - [1.3.1](update-notes/v1.3.1.md)
