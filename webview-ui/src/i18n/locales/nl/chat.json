@@ -344,9 +344,9 @@
 		"support": "Steun AI Code Orchestrator door ons een ster te geven op <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} maakt werken met rollen voorspelbaarder en de dagelijkse bediening betrouwbaarder.",
-			"continuity": "Stoppen, Context comprimeren en links naar subtaken werken zoals verwacht, en problemen met toolaanroepen worden duidelijk getoond in plaats van stil te mislukken.",
-			"alternatives": "Elke rol houdt zijn eigen profiel en model, los van de chat.",
+			"intro": "Vanaf versie {{version}} kunnen agents onafhankelijke taken tegelijk uitvoeren.",
+			"continuity": "Open de kaart van een agent in de hoofdchat om de voortgang te bekijken, vragen te beantwoorden of de agent te stoppen.",
+			"alternatives": "Wil je elke agent een eigen werkkopie geven? Schakel dan Git-worktrees in onder Instellingen → Modi.",
 			"signoff": "Veel plezier met coderen!"
 		},
 		"release": {
