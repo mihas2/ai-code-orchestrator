@@ -1,5 +1,25 @@
 # AI Code Orchestrator
 
+## [1.4.0] - 2026-12-27
+
+### Added
+
+- The orchestrator can delegate independent assignments in parallel. Each worker has its own conversation, role and model. Set the concurrency limit in Settings → Roles.
+- Worker cards in the main chat show progress and let you answer questions, review tool requests, send guidance or stop a worker.
+- Optional Git worktrees give each worker a separate copy of the staged project. You can inspect and approve patches before they enter your working tree and index. Agents edit the open folder by default.
+
+### Changed
+
+- Workers with overlapping write scopes take turns. Dependent tasks wait for earlier changes to be integrated.
+- The parent chat stays open during delegation. Messages sent there wait for the orchestrator, and completed batches remain available below the active workers.
+
+### Fixed
+
+- After an interrupted integration, the extension checks the patch, index and working files before recognizing an already applied change. It can also locate retained worktrees for manual recovery.
+- Revision checks protect updated and deleted runs from stale writes in other windows.
+- Concurrent tasks keep streamed tool calls separate. Ollama and OpenRouter model lists now skip malformed entries.
+- Worker file permissions support glob patterns on older extension hosts.
+
 ## [1.3.5] - 2026-11-21
 
 ### Changed
