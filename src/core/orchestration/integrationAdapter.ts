@@ -31,6 +31,7 @@ interface PreparedArtifact {
 	artifact: ArtifactDescriptor
 	contents: Buffer
 	paths: string[]
+	intent?: { file: string; identity: string }
 }
 
 /** Applies immutable patch artifacts after checking their recorded git base and touched paths. */
@@ -63,7 +64,7 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 		parentArtifacts?: readonly ArtifactDescriptor[]
 		parentNodeId?: string
 		childNodeId?: string
-	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string }> {
+	}): Promise<{ safe: boolean; conflicts: string[]; currentBaseHash?: string; alreadyApplied?: boolean }> {
 		const base = await this.captureBase(input.run)
 		const current = await this.git(["rev-parse", "HEAD"])
 		const conflicts = new Set<string>()
@@ -73,6 +74,8 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 		const parentPrepared = await Promise.all(
 			(input.parentArtifacts ?? []).map((artifact) => this.prepare(artifact)),
 		)
+		// One managed patch per worker attempt. Never infer success from a failed apply.
+		const alreadyApplied = prepared.length === 1 && (await this.matchesAppliedIntent(prepared[0]))
 		const scopes = input.node?.inputContract.fileScopes
 		const writeScopes = scopes?.write ?? scopes?.include
 		const seen = new Set<string>()
@@ -95,7 +98,7 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 						"diff",
 						"--quiet",
 						"--cached",
-						artifact.baseTree,
+						alreadyApplied ? artifact.resultTree! : artifact.baseTree,
 						"--",
 						...item.paths,
 					])
@@ -115,7 +118,9 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 			}
 			if (item.paths.length) {
 				try {
-					await apply(this.cwd, item.contents, "--check", "--index", "--whitespace=error-all")
+					// Reverse check also catches unstaged edits and recreated deleted files.
+					if (alreadyApplied) await apply(this.cwd, item.contents, "--reverse", "--check", "--index")
+					else await apply(this.cwd, item.contents, "--check", "--index", "--whitespace=error-all")
 				} catch {
 					conflicts.add(`patch:${item.artifact.ref}`)
 				}
@@ -133,7 +138,12 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 			})
 			for (const changedPath of conflictingPaths) conflicts.add(`parent_child:${changedPath}`)
 		}
-		return { safe: conflicts.size === 0, conflicts: [...conflicts], currentBaseHash: current }
+		return {
+			safe: conflicts.size === 0,
+			conflicts: [...conflicts],
+			currentBaseHash: current,
+			alreadyApplied: alreadyApplied && conflicts.size === 0,
+		}
 	}
 
 	async integrate(input: {
@@ -145,22 +155,25 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 		childNodeId?: string
 		idempotencyKey: string
 	}): Promise<{ artifactRefs: string[] }> {
-		const previous = this.completed.get(input.idempotencyKey)
+		const managed = input.artifacts.some((a) => a.ref.startsWith("aico-artifacts/"))
+		const previous = !managed && this.completed.get(input.idempotencyKey)
 		if (previous) return { artifactRefs: [...previous] }
 		const operation = async () => {
-			const cached = this.completed.get(input.idempotencyKey)
+			const cached = !managed && this.completed.get(input.idempotencyKey)
 			if (cached) return { artifactRefs: [...cached] }
 			const checked = await this.check(input)
 			if (!checked.safe) throw new Error(`Unsafe integration: ${checked.conflicts.join(", ")}`)
 			const prepared = await Promise.all(input.artifacts.map((artifact) => this.prepare(artifact)))
 			const nonEmpty = prepared.filter((item) => item.paths.length > 0)
-			if (nonEmpty.length)
+			if (nonEmpty.length && !checked.alreadyApplied) {
+				if (prepared.length === 1 && prepared[0].intent) await this.recordIntent(prepared[0].intent)
 				await apply(
 					this.cwd,
 					Buffer.concat(nonEmpty.map((item) => item.contents)),
 					"--index",
 					"--whitespace=error-all",
 				)
+			}
 			const paths = this.integratedPaths.get(input.run.runId) ?? new Set<string>()
 			for (const item of prepared) for (const changedPath of item.paths) paths.add(changedPath)
 			this.integratedPaths.set(input.run.runId, paths)
@@ -220,7 +233,50 @@ export class GitIntegrationAdapter implements IntegrationAdapter {
 		for (const changedPath of paths)
 			if (unsafePath.test(changedPath) || path.isAbsolute(changedPath))
 				throw new Error(`Unsafe artifact path: ${changedPath}`)
-		return { artifact, contents, paths: [...new Set(paths)] }
+		const intent =
+			managed && artifact.resultTree && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(artifact.resultTree)
+				? {
+						file: patchPath + ".applying",
+						identity: JSON.stringify([
+							artifact.runId,
+							artifact.nodeId,
+							artifact.attempt,
+							artifact.ref,
+							hash,
+							artifact.baseHash,
+							artifact.baseTree,
+							artifact.resultTree,
+						]),
+					}
+				: undefined
+		return { artifact, contents, paths: [...new Set(paths)], intent }
+	}
+
+	// Persist approval before mutating Git. The marker alone never proves that apply succeeded.
+	private async recordIntent({ file, identity }: NonNullable<PreparedArtifact["intent"]>) {
+		const handle = await fs.open(file, "wx", 0o600).catch(async (error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST" || (await fs.readFile(file, "utf8")) !== identity) throw error
+			return undefined
+		})
+		if (!handle) return
+		try {
+			await handle.writeFile(identity)
+			await handle.sync()
+		} finally {
+			await handle.close()
+		}
+	}
+
+	private async matchesAppliedIntent({ intent, artifact, paths }: PreparedArtifact) {
+		if (!intent || !artifact.resultTree || !paths.length) return false
+		try {
+			if ((await fs.readFile(intent.file, "utf8")) !== intent.identity) return false
+			// Check only affected paths. Other workers may have staged unrelated files.
+			await this.git(["--literal-pathspecs", "diff", "--quiet", "--cached", artifact.resultTree, "--", ...paths])
+			return true
+		} catch {
+			return false
+		}
 	}
 
 	private async git(args: string[]): Promise<string> {

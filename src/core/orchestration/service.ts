@@ -420,8 +420,35 @@ export class OrchestrationService implements OrchestratorService {
 				await this.transitionRun(s, "planned", "planReady")
 			}
 			if (s.pendingApproval === "plan") return
+			if (s.pendingApproval === "integration" && this.adapters.integration) {
+				for (const node of s.nodes) {
+					if (node.status !== "ready_to_integrate") continue
+					const artifacts = this.nodeArtifacts(s, node)
+					const checked = await this.adapters.integration
+						.check({ run: s.run, node, artifacts })
+						.catch(() => undefined)
+					if (!checked?.safe || !checked.alreadyApplied) continue
+					s.integrationResults = [
+						...(s.integrationResults ?? []),
+						{
+							nodeId: node.nodeId,
+							status: "integrated",
+							artifactRefs: [...node.artifactRefs],
+							conflictRefs: [],
+						},
+					]
+					await this.markIntegrated(s, node)
+				}
+				if (!s.nodes.some((n) => n.status === "ready_to_integrate")) delete s.pendingApproval
+			}
 			for (const n of s.nodes) {
 				if (n.status === "running" && !this.getWorkerHandle(id, n.nodeId)) {
+					const handle = await this.executor.recover?.(s.run, n)
+					if (handle) {
+						this.handles.set(workerKey(id, n.nodeId), handle)
+						this.startWatchdog(s, n, handle)
+						continue
+					}
 					await this.failNode(s, n, {
 						code: "recovery_unavailable",
 						message: t("common:workerSafety.interrupted"),
@@ -1001,6 +1028,17 @@ export class OrchestrationService implements OrchestratorService {
 			}
 		}
 	}
+	private async markIntegrated(s: OrchestrationSnapshot, node: OrchestrationNode) {
+		assertNodeTransition(node.status, "integrated")
+		node.status = "integrated"
+		node.timestamps.integrated = Date.now()
+		await this.saveEvent(
+			s,
+			"nodeStatusChanged",
+			{ nodeId: node.nodeId, status: node.status },
+			`node:${s.run.runId}:${node.nodeId}:${node.attempt}:integrated`,
+		)
+	}
 	private async finishIfReady(s: OrchestrationSnapshot, approved = false) {
 		if (
 			!s.nodes.length ||
@@ -1019,15 +1057,7 @@ export class OrchestrationService implements OrchestratorService {
 				node.outputContract.filesChanged.length === 0 &&
 				node.artifactRefs.length === 0
 			if (node.workspaceMode !== "shared" && !reportOnly) continue
-			assertNodeTransition(node.status, "integrated")
-			node.status = "integrated"
-			node.timestamps.integrated = Date.now()
-			await this.saveEvent(
-				s,
-				"nodeStatusChanged",
-				{ nodeId: node.nodeId, status: node.status },
-				`node:${s.run.runId}:${node.nodeId}:${node.attempt}:integrated`,
-			)
+			await this.markIntegrated(s, node)
 		}
 		const ready = s.nodes.filter((n) => n.status === "ready_to_integrate")
 		if (!ready.length && !s.nodes.every((n) => n.status === "integrated")) return
@@ -1055,6 +1085,14 @@ export class OrchestrationService implements OrchestratorService {
 		if (this.adapters.integration) {
 			for (const n of ready) {
 				if (terminalRun.has(s.run.status)) return
+				// Claim the current revision before Git side effects. Keep approval pending
+				// on disk until the corresponding result has been persisted.
+				if (n.artifactRefs.length) {
+					if (approved) s.pendingApproval = "integration"
+					await this.writeSnapshot(s)
+					if (approved) delete s.pendingApproval
+					if (terminalRun.has(s.run.status)) return
+				}
 				const result = await coordinateIntegration({
 					run: s.run,
 					node: n,
@@ -1089,16 +1127,8 @@ export class OrchestrationService implements OrchestratorService {
 					)
 					return
 				}
-				assertNodeTransition(n.status, "integrated")
-				n.status = "integrated"
-				n.timestamps.integrated = Date.now()
 				n.artifactRefs = result.artifactRefs
-				await this.saveEvent(
-					s,
-					"nodeStatusChanged",
-					{ status: n.status },
-					`node:${s.run.runId}:${n.nodeId}:${n.attempt}:integrated`,
-				)
+				await this.markIntegrated(s, n)
 			}
 		}
 		// Integration unlocks successors immediately. Only synthesis needs the entire DAG.
@@ -1151,9 +1181,25 @@ export class OrchestrationService implements OrchestratorService {
 			this.settleBatch(s)
 		}
 	}
+	private readonly writes = new WeakMap<OrchestrationSnapshot, Promise<void>>()
 	private async writeSnapshot(s: OrchestrationSnapshot, event?: OrchestrationEvent) {
-		// Reuse the same event key on retry. Never repeat an executor or Git operation.
+		// Freeze event contents now. Only inherit the revision from our own preceding write.
 		const copy = structuredClone(s)
+		const previous = this.writes.get(s) ?? Promise.resolve()
+		const write = previous.then(async () => {
+			if (s.storageRevision) copy.storageRevision = s.storageRevision
+			await this.saveWithRetry(s, copy, event)
+			if (copy.storageRevision) s.storageRevision = copy.storageRevision
+		})
+		this.writes.set(s, write)
+		try {
+			await write
+		} finally {
+			if (this.writes.get(s) === write) this.writes.delete(s)
+		}
+	}
+	private async saveWithRetry(s: OrchestrationSnapshot, copy: OrchestrationSnapshot, event?: OrchestrationEvent) {
+		// Reuse the same event key on retry. Never repeat an executor or Git operation.
 		try {
 			await this.persistence.save(copy, event)
 			return

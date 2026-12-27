@@ -365,6 +365,22 @@ export class AgentRuntime implements OrchestrationExecutor {
 		}, 250)
 	}
 
+	async recover(run: Start["run"], node: OrchestrationNode) {
+		if (run.settingsSnapshot.useWorkerWorktrees && node.workspaceMode !== "shared") {
+			try {
+				const retained = await this.workspaces.findRetained(run.runId, node.nodeId, node.attempt)
+				if (retained) {
+					this.host.log("[Orchestration] Retained worktree: " + retained)
+					void vscode.window.showWarningMessage(t("common:workerSafety.retained", { path: retained }))
+				}
+			} catch (error) {
+				this.host.log("[Orchestration] Worktree lookup failed: " + String(error))
+			}
+		}
+		// The old Task cannot be resumed. Its files remain available for manual recovery.
+		return undefined
+	}
+
 	async start({ run, node, idempotencyKey }: Start): Promise<ExecutionHandle> {
 		const root = this.host.getCurrentTask()
 		if (!root || root.taskId !== run.rootTaskId || root.abort)

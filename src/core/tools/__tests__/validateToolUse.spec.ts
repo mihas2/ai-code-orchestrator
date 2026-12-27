@@ -216,11 +216,12 @@ describe("mode-validator", () => {
 			)
 		})
 
-		it("throws error for disallowed tools in architect mode", () => {
-			// execute_command is a valid tool but not allowed in architect mode
-			expect(() => validateToolUse("execute_command", "architect", [])).toThrow(
-				'Tool "execute_command" is not allowed in architect mode.',
-			)
+		it("allows Architect commands but restricts file edits to Markdown", () => {
+			expect(() => validateToolUse("execute_command", "architect", [])).not.toThrow()
+			const edit = (path: string) =>
+				validateToolUse("write_to_file", "architect", [], undefined, { path, content: "text" })
+			expect(() => edit("plan.md")).not.toThrow()
+			expect(() => edit("main.ts")).toThrow(/Markdown files only/)
 		})
 
 		it("does not throw for allowed tools in architect mode", () => {

@@ -87,13 +87,11 @@ import { Task } from "../task/Task"
 
 import { webviewMessageHandler } from "./webviewMessageHandler"
 import { sanitizeToolUseId } from "../../utils/tool-id"
-import { OrchestrationService } from "../orchestration/service"
+import { OrchestrationService, GlobalStateOrchestrationPersistence, type OrchestrationNode } from "../orchestration"
 import { GitIntegrationAdapter } from "../orchestration/integrationAdapter"
 import { OrchestrationSynthesisAdapter, ReviewerAdapter } from "../orchestration/reviewerAdapter"
 import { FileOrchestrationPersistence, writeVerifiedBackup } from "../orchestration/filePersistence"
-import { GlobalStateOrchestrationPersistence } from "../orchestration/persistence"
 import { AgentRuntime, describeWorkers, historyRows } from "../orchestration/agentRuntime"
-import type { OrchestrationNode } from "../orchestration/types"
 import {
 	readyAssignments,
 	batchReport,

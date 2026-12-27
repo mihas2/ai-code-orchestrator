@@ -3,7 +3,7 @@ import os from "os"
 import path from "path"
 import { afterEach, describe, expect, it } from "vitest"
 
-import { assertWorkerWrite, extractResultContract } from "../resultContract"
+import { assertWorkerWrite, extractResultContract, matchesScope } from "../resultContract"
 
 const tempDirectories: string[] = []
 
@@ -118,4 +118,22 @@ it("checks actual write paths before a worker edits a shared directory", () => {
 	expect(() =>
 		assertWorkerWrite({ ...task, workerPermissions: { ...task.workerPermissions, readOnly: true } }, "src/new.ts"),
 	).toThrow()
+})
+
+it("checks standard worker exclusions and glob scopes on older extension hosts", () => {
+	const cwd = mkdtempSync(path.join(os.tmpdir(), "worker-glob-"))
+	tempDirectories.push(cwd)
+	const task = {
+		cwd,
+		workerPermissions: {
+			allowWorkerMcp: false,
+			allowWorkerCommands: false,
+			fileScopes: { include: ["src/**/*.{ts,js}"], exclude: [".git/**", "**/.git/**", "src/**/generated.*"] },
+		},
+	}
+	expect(() => assertWorkerWrite(task, "src/main.ts")).not.toThrow()
+	expect(() => assertWorkerWrite(task, "src/lib/main.js")).not.toThrow()
+	for (const file of ["src/lib/generated.ts", "src/.git/config.ts", "src/main.json", "other/main.js"])
+		expect(() => assertWorkerWrite(task, file)).toThrow("scope_violation")
+	expect(matchesScope("private/file", "!src/**")).toBe(false)
 })

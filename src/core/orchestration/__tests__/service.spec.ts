@@ -502,6 +502,36 @@ describe("native batch resilience", () => {
 			expect(start).not.toHaveBeenCalled()
 		},
 	)
+	it.each([true, false])(
+		"reconciles an interrupted approval without applying on resume, applied=%s",
+		async (applied) => {
+			const store = memory()
+			const first = new OrchestrationService(store.persistence, executor)
+			await first.start(job())
+			await first.dispatch("r")
+			const disk = store.get()
+			disk.run.status = "integrating"
+			disk.run.activeNodeIds = []
+			disk.pendingApproval = "integration"
+			Object.assign(disk.nodes[0], {
+				status: "ready_to_integrate",
+				workspaceMode: "isolated",
+				artifactRefs: ["change.patch"],
+			})
+			const integration = {
+				check: vi.fn(async () => ({ safe: true, conflicts: [], alreadyApplied: applied })),
+				integrate: vi.fn(async () => ({ artifactRefs: ["change.patch"] })),
+			}
+			const start = vi.fn(executor.start)
+			const service = new OrchestrationService(store.persistence, { start }, undefined, { integration })
+			await service.resumeBatch("r", "root")
+			expect(store.get().run.status).toBe(applied ? "completed" : "integrating")
+			expect(store.get().pendingApproval).toBe(applied ? undefined : "integration")
+			expect(integration.integrate).not.toHaveBeenCalled()
+			expect(start).not.toHaveBeenCalled()
+		},
+	)
+
 	it("never launches a canceled route", async () => {
 		const store = memory()
 		let release!: () => void
