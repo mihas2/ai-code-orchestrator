@@ -371,9 +371,9 @@
 		"support": "Si us plau, dona suport a AI Code Orchestrator fent una estrella al nostre <githubLink>GitHub</githubLink>.",
 		"finalRelease": {
 			"title": "AI Code Orchestrator {{version}}",
-			"intro": "AI Code Orchestrator {{version}} fa que treballar amb rols sigui més previsible i que els controls del dia a dia siguin més fiables.",
-			"continuity": "Aturar, condensar el context i els enllaços a subtasques funcionen com esperes, i els problemes amb les crides a eines es mostren clarament en lloc de fallar en silenci.",
-			"alternatives": "Cada rol manté el seu propi perfil i model, independentment del xat.",
+			"intro": "A la versió {{version}}, els agents poden fer tasques independents en paral·lel.",
+			"continuity": "Obre la targeta d’un agent al xat principal per veure’n el progrés, respondre preguntes o aturar-lo.",
+			"alternatives": "Si vols que cada agent tingui una còpia de treball pròpia, activa els worktrees de Git a Configuració → Modes.",
 			"signoff": "Bona programació!"
 		},
 		"release": {
