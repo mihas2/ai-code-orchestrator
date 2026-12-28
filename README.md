@@ -1,5 +1,6 @@
 <p align="center">
   <a href="https://marketplace.visualstudio.com/items?itemName=mihas2.ai-code-orchestrator"><img src="https://img.shields.io/badge/VS_Code_Marketplace-007ACC?style=flat&logo=visualstudiocode&logoColor=white" alt="VS Code Marketplace"></a>
+  <a href="https://open-vsx.org/extension/mihas2/ai-code-orchestrator"><img src="https://img.shields.io/badge/Open_VSX-A60EE5?style=flat&logo=openvsx&logoColor=white" alt="Open VSX"></a>
 </p>
 
 # AI Code Orchestrator
@@ -62,7 +63,7 @@ See [Parallel subtasks](./apps/docs/features/boomerang-tasks.md), [Worker worktr
 
 ## Installation
 
-Install the **AI Code Orchestrator** extension from the VS Code Marketplace, or rebuild a fresh VSIX locally:
+Install the **AI Code Orchestrator** extension from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=mihas2.ai-code-orchestrator) or [Open VSX](https://open-vsx.org/extension/mihas2/ai-code-orchestrator), or rebuild a fresh VSIX locally:
 
 ```bash
 pnpm install
